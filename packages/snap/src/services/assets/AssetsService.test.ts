@@ -1,3 +1,4 @@
+import type { Asset } from '@metamask/assets-controller';
 import type { KeyringAccount } from '@metamask/keyring-api';
 import { KeyringEvent } from '@metamask/keyring-api';
 import { emitSnapKeyringEvent } from '@metamask/keyring-snap-sdk';
@@ -19,9 +20,47 @@ import {
   TokenMetadata,
 } from '../../constants';
 import type { AssetEntity } from '../../entities/assets';
+import type { CoreMessengerCaller } from '../../types/core-messenger';
 import { mockLogger } from '../../utils/mockLogger';
 import { MigrationStage } from '../migration/stage';
-import type { TronAssetsControllerAdapter } from '../migration/TronAssetsControllerAdapter';
+
+/**
+ * Builds a minimal Core `Asset` for AssetsController:getAsset mocks.
+ *
+ * @param assetId - CAIP-19 asset id.
+ * @param amount - Raw balance amount.
+ * @param metadata - Display metadata fields.
+ * @param metadata.symbol - Asset symbol.
+ * @param metadata.name - Asset name.
+ * @param metadata.decimals - Asset decimals.
+ * @param metadata.image - Optional asset image URL.
+ * @returns A Core Asset stub.
+ */
+function buildControllerAsset(
+  assetId: string,
+  amount: string,
+  metadata: {
+    symbol: string;
+    name: string;
+    decimals: number;
+    image?: string;
+  },
+): Asset {
+  return {
+    id: assetId as Asset['id'],
+    chainId: Network.Mainnet as Asset['chainId'],
+    balance: { amount },
+    metadata: {
+      type: 'fungible',
+      symbol: metadata.symbol,
+      name: metadata.name,
+      decimals: metadata.decimals,
+      image: metadata.image,
+    },
+    price: { price: 0, lastUpdated: 0 },
+    fiatValue: 0,
+  } as Asset;
+}
 
 /**
  * Subset of State methods.
@@ -196,8 +235,9 @@ type WithAssetsServiceCallback<ReturnValue> = (payload: {
   >;
   mockTokenApiClient: jest.Mocked<Pick<TokenApiClient, 'getTokensMetadata'>>;
   mockSnapClient: jest.Mocked<Pick<SnapClient, 'trackError'>>;
-  mockTronAssetsControllerAdapter: jest.Mocked<
-    Pick<TronAssetsControllerAdapter, 'getMigrationStage' | 'getAsset'>
+  mockCoreMessenger: { call: jest.Mock };
+  mockResolveStage: jest.MockedFunction<
+    (chainId: string) => Promise<MigrationStage>
   >;
 }) => Promise<ReturnValue> | ReturnValue;
 
@@ -271,12 +311,13 @@ async function withAssetsService<ReturnValue>(
     trackError: jest.fn().mockResolvedValue(undefined),
   };
 
-  const mockTronAssetsControllerAdapter: jest.Mocked<
-    Pick<TronAssetsControllerAdapter, 'getMigrationStage' | 'getAsset'>
-  > = {
-    getMigrationStage: jest.fn().mockResolvedValue(MigrationStage.Off),
-    getAsset: jest.fn().mockResolvedValue(null),
+  const mockMessengerCall = jest.fn().mockResolvedValue(undefined);
+  const mockCoreMessenger = {
+    call: mockMessengerCall,
   };
+  const mockResolveStage = jest
+    .fn<Promise<MigrationStage>, [string]>()
+    .mockResolvedValue(MigrationStage.Off);
 
   const assetsService = new AssetsService({
     logger: mockLogger,
@@ -287,8 +328,8 @@ async function withAssetsService<ReturnValue>(
     priceApiClient: mockPriceApiClient,
     tokenApiClient: mockTokenApiClient,
     snapClient: mockSnapClient,
-    tronAssetsControllerAdapter:
-      mockTronAssetsControllerAdapter as unknown as TronAssetsControllerAdapter,
+    coreMessenger: mockCoreMessenger as CoreMessengerCaller,
+    resolveStage: mockResolveStage,
   });
 
   return await testFunction({
@@ -300,11 +341,61 @@ async function withAssetsService<ReturnValue>(
     mockPriceApiClient,
     mockTokenApiClient,
     mockSnapClient,
-    mockTronAssetsControllerAdapter,
+    mockCoreMessenger,
+    mockResolveStage,
   });
 }
 
 describe('AssetsService', () => {
+  describe('isFiat', () => {
+    it('identifies ISO 4217 asset IDs', () => {
+      expect(AssetsService.isFiat('swift:0/iso4217:USD')).toBe(true);
+      expect(AssetsService.isFiat(KnownCaip19Id.TrxMainnet)).toBe(false);
+    });
+  });
+
+  describe('repository reads', () => {
+    it('delegates account and asset queries to the repository', async () => {
+      await withAssetsService(
+        async ({ assetsService, mockAssetsRepository }) => {
+          const asset: AssetEntity = {
+            assetType: KnownCaip19Id.TrxMainnet,
+            keyringAccountId: mockAccount.id,
+            network: Network.Mainnet,
+            symbol: 'TRX',
+            decimals: 6,
+            rawAmount: '1000000',
+            uiAmount: '1',
+            iconUrl: '',
+          };
+
+          mockAssetsRepository.getByAccountId.mockResolvedValue([asset]);
+          mockAssetsRepository.getByAccountIdAndAssetTypes.mockResolvedValue([
+            asset,
+          ]);
+          mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
+            asset,
+          );
+
+          expect(
+            await assetsService.getAllAssetsByAccountId(mockAccount.id),
+          ).toStrictEqual([asset]);
+          expect(
+            await assetsService.getAssetsByAccountId(mockAccount.id, [
+              asset.assetType,
+            ]),
+          ).toStrictEqual([asset]);
+          expect(
+            await assetsService.getAssetByAccountId(
+              mockAccount.id,
+              asset.assetType,
+            ),
+          ).toStrictEqual(asset);
+        },
+      );
+    });
+  });
+
   describe('fetchAssetsAndBalancesForAccount', () => {
     describe('inactive account fallback', () => {
       it('falls back to TRC20 balance endpoint when account info fails (inactive account)', async () => {
@@ -1478,6 +1569,56 @@ describe('AssetsService', () => {
         );
       });
     });
+
+    it('fetches only special assets at the controller-only stage', async () => {
+      await withAssetsService(
+        async ({
+          assetsService,
+          mockResolveStage,
+          mockTrongridApiClient,
+          mockTronHttpClient,
+          mockPriceApiClient,
+          mockTokenApiClient,
+        }) => {
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerOnly,
+          );
+          mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
+            createMockTronAccount({
+              address: mockAccount.address,
+              balance: 1_000_000,
+              trc20: [{ TToken: '100' }],
+            }),
+          );
+          mockTronHttpClient.getAccountResources.mockResolvedValue(
+            getMockAccountResources({
+              freeNetLimit: 1000,
+              EnergyLimit: 2000,
+            }),
+          );
+          mockTronHttpClient.getReward.mockResolvedValue(300);
+
+          const assets = await assetsService.fetchAssetsAndBalancesForAccount(
+            Network.Mainnet,
+            mockAccount,
+          );
+
+          expect(assets).toHaveLength(9);
+          expect(
+            assets.every((asset: AssetEntity) =>
+              SPECIAL_ASSETS.includes(asset.assetType),
+            ),
+          ).toBe(true);
+          expect(
+            mockTrongridApiClient.getTrc20BalancesByAddress,
+          ).not.toHaveBeenCalled();
+          expect(mockTokenApiClient.getTokensMetadata).not.toHaveBeenCalled();
+          expect(
+            mockPriceApiClient.getMultipleSpotPrices,
+          ).not.toHaveBeenCalled();
+        },
+      );
+    });
   });
 
   describe('getHistoricalPrice', () => {
@@ -1499,56 +1640,7 @@ describe('AssetsService', () => {
     });
   });
 
-  describe('buildControllerSnapshot', () => {
-    it('includes all special assets with their amounts and metadata', async () => {
-      await withAssetsService(async ({ assetsService }) => {
-        const specialAssetIds = SPECIAL_ASSETS.filter((assetId) =>
-          assetId.startsWith(`${Network.Mainnet}/`),
-        );
-        const assets = specialAssetIds.map((assetId, index) => {
-          const metadata = TokenMetadata[assetId as keyof typeof TokenMetadata];
-
-          return {
-            assetType: assetId,
-            keyringAccountId: mockAccount.id,
-            network: Network.Mainnet,
-            symbol: metadata.symbol,
-            decimals: metadata.decimals,
-            rawAmount: String(index + 1),
-            uiAmount: String(index + 1),
-            iconUrl: metadata.iconUrl,
-          } as AssetEntity;
-        });
-
-        const [snapshot] = assetsService.buildControllerSnapshot(
-          mockAccount,
-          Network.Mainnet,
-          assets,
-        );
-
-        expect(snapshot).toHaveLength(9);
-        expect(snapshot).toStrictEqual(
-          specialAssetIds.map((assetId, index) => {
-            const metadata =
-              TokenMetadata[assetId as keyof typeof TokenMetadata];
-
-            return {
-              assetId,
-              amount: String(index + 1),
-              metadata: {
-                symbol: metadata.symbol,
-                name: metadata.name,
-                decimals: metadata.decimals,
-                image: metadata.iconUrl,
-              },
-            };
-          }),
-        );
-      });
-    });
-  });
-
-  describe('getAssetForStage', () => {
+  describe('getAsset', () => {
     const accountId = mockAccount.id;
     const assetId = KnownCaip19Id.TrxMainnet;
     const snapAsset: AssetEntity = {
@@ -1565,6 +1657,7 @@ describe('AssetsService', () => {
       ...snapAsset,
       rawAmount: '1000000',
       uiAmount: '1',
+      iconUrl: TokenMetadata[KnownCaip19Id.TrxMainnet].iconUrl ?? '',
     };
 
     it('reads from Snap state at stage Off', async () => {
@@ -1572,22 +1665,18 @@ describe('AssetsService', () => {
         async ({
           assetsService,
           mockAssetsRepository,
-          mockTronAssetsControllerAdapter,
+          mockCoreMessenger,
+          mockResolveStage,
         }) => {
+          mockResolveStage.mockResolvedValue(MigrationStage.Off);
           mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
             snapAsset,
           );
 
-          const asset = await assetsService.getAssetForStage(
-            MigrationStage.Off,
-            accountId,
-            assetId,
-          );
+          const asset = await assetsService.getAsset(accountId, assetId);
 
           expect(asset).toStrictEqual(snapAsset);
-          expect(
-            mockTronAssetsControllerAdapter.getAsset,
-          ).not.toHaveBeenCalled();
+          expect(mockCoreMessenger.call).not.toHaveBeenCalled();
         },
       );
     });
@@ -1597,20 +1686,21 @@ describe('AssetsService', () => {
         async ({
           assetsService,
           mockAssetsRepository,
-          mockTronAssetsControllerAdapter,
+          mockCoreMessenger,
+          mockResolveStage,
         }) => {
-          mockTronAssetsControllerAdapter.getAsset.mockResolvedValue(null);
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerWithFallback,
+          );
+          mockCoreMessenger.call.mockResolvedValue(undefined);
           mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
             snapAsset,
           );
 
-          const asset = await assetsService.getAssetForStage(
-            MigrationStage.ReadAssetsControllerWithFallback,
-            accountId,
-            assetId,
-          );
+          const asset = await assetsService.getAsset(accountId, assetId);
 
-          expect(mockTronAssetsControllerAdapter.getAsset).toHaveBeenCalledWith(
+          expect(mockCoreMessenger.call).toHaveBeenCalledWith(
+            'AssetsController:getAsset',
             accountId,
             assetId,
           );
@@ -1629,20 +1719,24 @@ describe('AssetsService', () => {
         async ({
           assetsService,
           mockAssetsRepository,
-          mockTronAssetsControllerAdapter,
+          mockCoreMessenger,
+          mockResolveStage,
         }) => {
-          mockTronAssetsControllerAdapter.getAsset.mockResolvedValue(
-            controllerAsset,
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerWithFallback,
+          );
+          mockCoreMessenger.call.mockResolvedValue(
+            buildControllerAsset(assetId, controllerAsset.rawAmount, {
+              symbol: controllerAsset.symbol,
+              name: 'Tron',
+              decimals: controllerAsset.decimals,
+            }),
           );
           mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
             snapAsset,
           );
 
-          const asset = await assetsService.getAssetForStage(
-            MigrationStage.ReadAssetsControllerWithFallback,
-            accountId,
-            assetId,
-          );
+          const asset = await assetsService.getAsset(accountId, assetId);
 
           expect(asset).toStrictEqual(controllerAsset);
           expect(
@@ -1654,15 +1748,14 @@ describe('AssetsService', () => {
 
     it('throws when controller asset is missing at stage ReadAssetsControllerWithoutFallback', async () => {
       await withAssetsService(
-        async ({ assetsService, mockTronAssetsControllerAdapter }) => {
-          mockTronAssetsControllerAdapter.getAsset.mockResolvedValue(null);
+        async ({ assetsService, mockCoreMessenger, mockResolveStage }) => {
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerWithoutFallback,
+          );
+          mockCoreMessenger.call.mockResolvedValue(undefined);
 
           await expect(
-            assetsService.getAssetForStage(
-              MigrationStage.ReadAssetsControllerWithoutFallback,
-              accountId,
-              assetId,
-            ),
+            assetsService.getAsset(accountId, assetId),
           ).rejects.toThrow(`Asset not found in controller: ${assetId}`);
           expect(mockLogger.error).toHaveBeenCalledWith(
             expect.anything(),
@@ -1675,17 +1768,20 @@ describe('AssetsService', () => {
 
     it('reads controller data at stage ReadAssetsControllerWithoutFallback', async () => {
       await withAssetsService(
-        async ({ assetsService, mockTronAssetsControllerAdapter }) => {
-          mockTronAssetsControllerAdapter.getAsset.mockResolvedValue(
-            controllerAsset,
+        async ({ assetsService, mockCoreMessenger, mockResolveStage }) => {
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerWithoutFallback,
+          );
+          mockCoreMessenger.call.mockResolvedValue(
+            buildControllerAsset(assetId, controllerAsset.rawAmount, {
+              symbol: controllerAsset.symbol,
+              name: 'Tron',
+              decimals: controllerAsset.decimals,
+            }),
           );
 
           expect(
-            await assetsService.getAssetForStage(
-              MigrationStage.ReadAssetsControllerWithoutFallback,
-              accountId,
-              assetId,
-            ),
+            await assetsService.getAsset(accountId, assetId),
           ).toStrictEqual(controllerAsset);
         },
       );
@@ -1696,17 +1792,21 @@ describe('AssetsService', () => {
         async ({
           assetsService,
           mockAssetsRepository,
-          mockTronAssetsControllerAdapter,
+          mockCoreMessenger,
+          mockResolveStage,
         }) => {
-          mockTronAssetsControllerAdapter.getAsset.mockResolvedValue(
-            controllerAsset,
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerOnly,
+          );
+          mockCoreMessenger.call.mockResolvedValue(
+            buildControllerAsset(assetId, controllerAsset.rawAmount, {
+              symbol: controllerAsset.symbol,
+              name: 'Tron',
+              decimals: controllerAsset.decimals,
+            }),
           );
 
-          const asset = await assetsService.getAssetForStage(
-            MigrationStage.ReadAssetsControllerOnly,
-            accountId,
-            assetId,
-          );
+          const asset = await assetsService.getAsset(accountId, assetId);
 
           expect(asset).toStrictEqual(controllerAsset);
           expect(
@@ -1716,26 +1816,59 @@ describe('AssetsService', () => {
       );
     });
 
-    it('returns assets in order from getAssetsForStage', async () => {
+    it('always reads special assets from Snap state', async () => {
+      await withAssetsService(
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockCoreMessenger,
+          mockResolveStage,
+        }) => {
+          const specialAsset: AssetEntity = {
+            ...snapAsset,
+            assetType: KnownCaip19Id.EnergyMainnet,
+            symbol: 'ENERGY',
+          } as AssetEntity;
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerOnly,
+          );
+          mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
+            specialAsset,
+          );
+
+          expect(
+            await assetsService.getAsset(
+              accountId,
+              KnownCaip19Id.EnergyMainnet,
+            ),
+          ).toStrictEqual(specialAsset);
+          expect(mockResolveStage).not.toHaveBeenCalled();
+          expect(mockCoreMessenger.call).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    it('returns assets in order from getAssets', async () => {
       await withAssetsService(
         async ({ assetsService, mockAssetsRepository }) => {
           const bandwidthId = KnownCaip19Id.BandwidthMainnet;
           const energyId = KnownCaip19Id.EnergyMainnet;
+          const bandwidthAsset: AssetEntity = {
+            ...snapAsset,
+            assetType: bandwidthId,
+            symbol: 'BANDWIDTH',
+          };
 
           mockAssetsRepository.getByAccountIdAndAssetType
-            .mockResolvedValueOnce(snapAsset)
-            .mockResolvedValueOnce({
-              ...snapAsset,
-              assetType: bandwidthId,
-              symbol: 'BANDWIDTH',
-            })
-            .mockResolvedValueOnce(null);
+            .mockResolvedValueOnce(bandwidthAsset)
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(snapAsset);
 
-          const assets = await assetsService.getAssetsForStage(
-            MigrationStage.Off,
-            accountId,
-            [assetId, bandwidthId, energyId],
-          );
+          const assets = await assetsService.getAssets(accountId, [
+            assetId,
+            bandwidthId,
+            energyId,
+          ]);
 
           expect(assets).toHaveLength(3);
           expect(assets[0]?.assetType).toBe(assetId);
@@ -1746,15 +1879,71 @@ describe('AssetsService', () => {
     });
   });
 
+  describe('getKeyringAssetsByAccountId', () => {
+    it('returns only special assets after migration starts', async () => {
+      await withAssetsService(
+        async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
+          const regularAsset: AssetEntity = {
+            assetType: KnownCaip19Id.TrxMainnet,
+            keyringAccountId: mockAccount.id,
+            network: Network.Mainnet,
+            symbol: 'TRX',
+            decimals: 6,
+            rawAmount: '1000000',
+            uiAmount: '1',
+            iconUrl: '',
+          };
+          const specialAsset: AssetEntity = {
+            ...regularAsset,
+            assetType: KnownCaip19Id.EnergyMainnet,
+            symbol: 'ENERGY',
+          };
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerWithFallback,
+          );
+          mockAssetsRepository.getByAccountId.mockResolvedValue([
+            regularAsset,
+            specialAsset,
+          ]);
+
+          expect(
+            await assetsService.getKeyringAssetsByAccountId(mockAccount.id),
+          ).toStrictEqual([specialAsset]);
+        },
+      );
+    });
+
+    it('returns all assets while migration is off', async () => {
+      await withAssetsService(
+        async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
+          const assets: AssetEntity[] = [
+            {
+              assetType: KnownCaip19Id.TrxMainnet,
+              keyringAccountId: mockAccount.id,
+              network: Network.Mainnet,
+              symbol: 'TRX',
+              decimals: 6,
+              rawAmount: '1000000',
+              uiAmount: '1',
+              iconUrl: '',
+            },
+          ];
+          mockResolveStage.mockResolvedValue(MigrationStage.Off);
+          mockAssetsRepository.getByAccountId.mockResolvedValue(assets);
+
+          expect(
+            await assetsService.getKeyringAssetsByAccountId(mockAccount.id),
+          ).toStrictEqual(assets);
+        },
+      );
+    });
+  });
+
   describe('saveMany', () => {
     it('does not persist or emit events at controller-only stage', async () => {
       await withAssetsService(
-        async ({
-          assetsService,
-          mockAssetsRepository,
-          mockTronAssetsControllerAdapter,
-        }) => {
-          mockTronAssetsControllerAdapter.getMigrationStage.mockResolvedValue(
+        async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
+          mockResolveStage.mockResolvedValue(
             MigrationStage.ReadAssetsControllerOnly,
           );
           const assets: AssetEntity[] = [
@@ -1774,6 +1963,98 @@ describe('AssetsService', () => {
 
           expect(mockAssetsRepository.saveMany).not.toHaveBeenCalled();
           expect(emitSnapKeyringEvent).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    it('persists all assets but emits only special assets at an active stage', async () => {
+      await withAssetsService(
+        async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerWithFallback,
+          );
+          const regularAsset: AssetEntity = {
+            assetType: KnownCaip19Id.TrxMainnet,
+            keyringAccountId: mockAccount.id,
+            network: Network.Mainnet,
+            symbol: 'TRX',
+            decimals: 6,
+            rawAmount: '1000000',
+            uiAmount: '1',
+            iconUrl: '',
+          };
+          const specialAsset: AssetEntity = {
+            ...regularAsset,
+            assetType: KnownCaip19Id.BandwidthMainnet,
+            symbol: 'BANDWIDTH',
+            decimals: 0,
+            rawAmount: '500',
+            uiAmount: '500',
+          };
+
+          await assetsService.saveMany([regularAsset, specialAsset]);
+
+          expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith([
+            regularAsset,
+            specialAsset,
+          ]);
+          const balancesEvent = jest
+            .mocked(emitSnapKeyringEvent)
+            .mock.calls.find(
+              ([, event]) => event === KeyringEvent.AccountBalancesUpdated,
+            );
+          expect(balancesEvent?.[2]).toStrictEqual({
+            balances: {
+              [mockAccount.id]: {
+                [specialAsset.assetType]: {
+                  unit: specialAsset.symbol,
+                  amount: specialAsset.uiAmount,
+                },
+              },
+            },
+          });
+        },
+      );
+    });
+
+    it('does not zero persisted regular assets during a special-only refresh', async () => {
+      await withAssetsService(
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockResolveStage,
+          mockState,
+        }) => {
+          mockResolveStage.mockResolvedValue(
+            MigrationStage.ReadAssetsControllerOnly,
+          );
+          const regularAsset: AssetEntity = {
+            assetType: `${Network.Mainnet}/trc20:TToken`,
+            keyringAccountId: mockAccount.id,
+            network: Network.Mainnet,
+            symbol: 'TOKEN',
+            decimals: 6,
+            rawAmount: '100',
+            uiAmount: '0.0001',
+            iconUrl: '',
+          } as AssetEntity;
+          const specialAsset: AssetEntity = {
+            ...regularAsset,
+            assetType: KnownCaip19Id.EnergyMainnet,
+            symbol: 'ENERGY',
+            decimals: 0,
+            rawAmount: '10',
+            uiAmount: '10',
+          };
+          mockState.getKey.mockResolvedValue({
+            [mockAccount.id]: [regularAsset],
+          });
+
+          await assetsService.saveMany([specialAsset]);
+
+          expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith([
+            specialAsset,
+          ]);
         },
       );
     });

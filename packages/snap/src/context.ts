@@ -1,3 +1,5 @@
+import { getMessenger } from '@metamask/snaps-sdk';
+
 import { InMemoryCache } from './caching/InMemoryCache';
 import { StateCache } from './caching/StateCache';
 import { PriceApiClient } from './clients/price-api/PriceApiClient';
@@ -7,7 +9,6 @@ import { TokenApiClient } from './clients/token-api/TokenApiClient';
 import { TronHttpClient } from './clients/tron-http/TronHttpClient';
 import { TrongridApiClient } from './clients/trongrid/TrongridApiClient';
 import { TronWebFactory } from './clients/tronweb/TronWebFactory';
-import { WalletMessengerClient } from './clients/wallet/WalletMessengerClient';
 import { AssetsHandler } from './handlers/assets';
 import { ClientRequestHandler } from './handlers/clientRequest/clientRequest';
 import { CronHandler } from './handlers/cronjob';
@@ -21,7 +22,6 @@ import { AssetsService } from './services/assets/AssetsService';
 import { ConfigProvider } from './services/config';
 import { ConfirmationHandler } from './services/confirmation/ConfirmationHandler';
 import { createStageResolver } from './services/migration/stage';
-import { TronAssetsControllerAdapter } from './services/migration/TronAssetsControllerAdapter';
 import { FeeCalculatorService } from './services/send/FeeCalculatorService';
 import { SendService } from './services/send/SendService';
 import { StakingService } from './services/staking/StakingService';
@@ -32,7 +32,7 @@ import { TransactionScanService } from './services/transaction-scan/TransactionS
 import { TransactionsRepository } from './services/transactions/TransactionsRepository';
 import { TransactionsService } from './services/transactions/TransactionsService';
 import { WalletService } from './services/wallet/WalletService';
-import type { WalletMessenger } from './types/wallet-messenger';
+import type { CoreMessenger } from './types/core-messenger';
 import logger, { noOpLogger } from './utils/logger';
 
 /**
@@ -58,15 +58,8 @@ const state = new State({
 });
 
 const snapClient = new SnapClient({ logger });
-const walletMessengerClient = new WalletMessengerClient(
-  (globalThis as unknown as { messenger?: WalletMessenger }).messenger,
-);
-const resolveMigrationStage = createStageResolver(walletMessengerClient);
-export const tronAssetsControllerAdapter = new TronAssetsControllerAdapter(
-  walletMessengerClient,
-  resolveMigrationStage,
-);
-export { resolveMigrationStage };
+const coreMessenger = getMessenger<CoreMessenger>();
+export const resolveMigrationStage = createStageResolver(coreMessenger);
 
 // Repositories - depend on State
 const accountsRepository = new AccountsRepository(state);
@@ -111,7 +104,8 @@ const assetsService = new AssetsService({
   priceApiClient,
   tokenApiClient,
   snapClient,
-  tronAssetsControllerAdapter,
+  coreMessenger,
+  resolveStage: resolveMigrationStage,
 });
 
 const transactionsService = new TransactionsService({
@@ -152,7 +146,6 @@ const sendService = new SendService({
   tronWebFactory,
   feeCalculatorService,
   transactionExpirationRefresherService,
-  tronAssetsControllerAdapter,
 });
 
 const stakingService = new StakingService({
@@ -180,7 +173,6 @@ const confirmationHandler = new ConfirmationHandler({
   tronWebFactory,
   assetsService,
   feeCalculatorService,
-  tronAssetsControllerAdapter,
 });
 
 /**
@@ -202,7 +194,6 @@ const clientRequestHandler = new ClientRequestHandler({
   confirmationHandler,
   transactionsService,
   transactionExpirationRefresherService,
-  tronAssetsControllerAdapter,
 });
 const cronHandler = new CronHandler({
   logger,

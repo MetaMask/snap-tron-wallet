@@ -17,7 +17,6 @@ import type { AccountsService } from '../../services/accounts/AccountsService';
 import type { AssetsService } from '../../services/assets/AssetsService';
 import type { ConfirmationHandler } from '../../services/confirmation/ConfirmationHandler';
 import { MigrationStage } from '../../services/migration/stage';
-import type { TronAssetsControllerAdapter } from '../../services/migration/TronAssetsControllerAdapter';
 import type { FeeCalculatorService } from '../../services/send/FeeCalculatorService';
 import type { SendService } from '../../services/send/SendService';
 import type { ComputeFeeResult } from '../../services/send/types';
@@ -39,15 +38,12 @@ const createPassThroughTransactionExpirationRefresherService = () =>
     ensureFreshRawData: jest.fn(async ({ rawData }) => rawData),
   }) as unknown as TransactionExpirationRefresherService;
 
-const getMigrationStageMock = jest
-  .fn<Promise<MigrationStage>, []>()
+const mockResolveStage = jest
+  .fn<Promise<MigrationStage>, [string]>()
   .mockResolvedValue(MigrationStage.ReadAssetsControllerWithFallback);
-const mockTronAssetsControllerAdapter = {
-  getMigrationStage: getMigrationStageMock,
-} as unknown as TronAssetsControllerAdapter;
 
 const restoreMigrationStageMock = () => {
-  getMigrationStageMock.mockResolvedValue(
+  mockResolveStage.mockResolvedValue(
     MigrationStage.ReadAssetsControllerWithFallback,
   );
 };
@@ -55,9 +51,7 @@ const restoreMigrationStageMock = () => {
 type WithClientRequestHandlerCallback<ReturnValue> = (payload: {
   handler: ClientRequestHandler;
   mockAccountsService: jest.Mocked<Pick<AccountsService, 'findById'>>;
-  mockAssetsService: jest.Mocked<
-    Pick<AssetsService, 'getAssetsForStage' | 'getAssetForStage'>
-  >;
+  mockAssetsService: jest.Mocked<Pick<AssetsService, 'getAssets' | 'getAsset'>>;
   mockSendService: jest.Mocked<Pick<SendService, 'buildTransaction'>>;
   mockFeeCalculatorService: jest.Mocked<
     Pick<FeeCalculatorService, 'computeFee'>
@@ -81,10 +75,10 @@ async function withClientRequestHandler<ReturnValue>(
   };
 
   const mockAssetsService: jest.Mocked<
-    Pick<AssetsService, 'getAssetsForStage' | 'getAssetForStage'>
+    Pick<AssetsService, 'getAssets' | 'getAsset'>
   > = {
-    getAssetsForStage: jest.fn(),
-    getAssetForStage: jest.fn(),
+    getAssets: jest.fn(),
+    getAsset: jest.fn(),
   };
 
   const mockSendService: jest.Mocked<Pick<SendService, 'buildTransaction'>> = {
@@ -115,7 +109,6 @@ async function withClientRequestHandler<ReturnValue>(
     transactionsService: {} as TransactionsService,
     transactionExpirationRefresherService:
       createPassThroughTransactionExpirationRefresherService(),
-    tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
   });
 
   return await testFunction({
@@ -181,7 +174,7 @@ describe('ClientRequestHandler', () => {
       } as unknown as jest.Mocked<AccountsService>;
 
       mockAssetsService = {
-        getAssetsForStage: jest.fn(),
+        getAssets: jest.fn(),
       } as unknown as jest.Mocked<AssetsService>;
 
       mockSendService = {} as unknown as jest.Mocked<SendService>;
@@ -249,7 +242,6 @@ describe('ClientRequestHandler', () => {
         transactionsService: mockTransactionsService,
         transactionExpirationRefresherService:
           mockTransactionExpirationRefresherService as unknown as TransactionExpirationRefresherService,
-        tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
       });
     });
 
@@ -424,7 +416,6 @@ describe('ClientRequestHandler', () => {
             new TransactionExpirationRefresherService({
               tronWebFactory: mockTronWebFactory,
             }),
-          tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
         });
 
         await clientRequestHandler.handle(request as JsonRpcRequest);
@@ -613,7 +604,7 @@ describe('ClientRequestHandler', () => {
         mockTronWeb.trx.sign.mockResolvedValue(signedTransaction);
 
         // Mock available resources
-        mockAssetsService.getAssetsForStage.mockResolvedValue([
+        mockAssetsService.getAssets.mockResolvedValue([
           { rawAmount: '5000' }, // Bandwidth
           { rawAmount: '100000' }, // Energy
         ] as any);
@@ -658,8 +649,7 @@ describe('ClientRequestHandler', () => {
         ).toHaveBeenCalledWith('TriggerSmartContract', expect.any(String));
         // trx.sign is NOT called - fee computation uses unsigned transactions
         expect(mockTronWeb.trx.sign).not.toHaveBeenCalled();
-        expect(mockAssetsService.getAssetsForStage).toHaveBeenCalledWith(
-          MigrationStage.ReadAssetsControllerWithFallback,
+        expect(mockAssetsService.getAssets).toHaveBeenCalledWith(
           TEST_ACCOUNT_ID,
           [Networks[scope].bandwidth.id, Networks[scope].energy.id],
         );
@@ -754,7 +744,7 @@ describe('ClientRequestHandler', () => {
         };
         mockTronWeb.trx.sign.mockResolvedValue(signedTransaction);
 
-        mockAssetsService.getAssetsForStage.mockResolvedValue([
+        mockAssetsService.getAssets.mockResolvedValue([
           { rawAmount: '1000' }, // Bandwidth
           { rawAmount: '0' }, // Energy (not needed for native transfer)
         ] as any);
@@ -849,7 +839,7 @@ describe('ClientRequestHandler', () => {
         });
 
         // No resources available
-        mockAssetsService.getAssetsForStage.mockResolvedValue([
+        mockAssetsService.getAssets.mockResolvedValue([
           undefined, // No bandwidth asset
           undefined, // No energy asset
         ] as any);
@@ -1021,7 +1011,6 @@ describe('ClientRequestHandler', () => {
         transactionsService: mockTransactionsService,
         transactionExpirationRefresherService:
           createPassThroughTransactionExpirationRefresherService(),
-        tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
       });
     });
 
@@ -1247,7 +1236,6 @@ describe('ClientRequestHandler', () => {
         transactionsService: {} as unknown as jest.Mocked<TransactionsService>,
         transactionExpirationRefresherService:
           createPassThroughTransactionExpirationRefresherService(),
-        tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
       });
     });
 
@@ -1381,7 +1369,7 @@ describe('ClientRequestHandler - signAndSendTransaction', () => {
     } as unknown as jest.Mocked<AccountsService>;
 
     mockAssetsService = {
-      getAssetsForStage: jest.fn(),
+      getAssets: jest.fn(),
     } as unknown as jest.Mocked<AssetsService>;
 
     mockSendService = {} as unknown as jest.Mocked<SendService>;
@@ -1438,7 +1426,6 @@ describe('ClientRequestHandler - signAndSendTransaction', () => {
       transactionsService: mockTransactionsService,
       transactionExpirationRefresherService:
         createPassThroughTransactionExpirationRefresherService(),
-      tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
     });
   });
 
@@ -1662,7 +1649,7 @@ describe('ClientRequestHandler - onAmountInput', () => {
         ];
 
         mockAccountsService.findById.mockResolvedValue(mockAccount);
-        mockAssetsService.getAssetsForStage.mockResolvedValue(mockAssets);
+        mockAssetsService.getAssets.mockResolvedValue(mockAssets);
 
         const result = await handler.handle(request);
 
@@ -1720,7 +1707,7 @@ describe('ClientRequestHandler - onAmountInput', () => {
         ];
 
         mockAccountsService.findById.mockResolvedValue(mockAccount);
-        mockAssetsService.getAssetsForStage.mockResolvedValue(mockAssets);
+        mockAssetsService.getAssets.mockResolvedValue(mockAssets);
         mockSendService.buildTransaction.mockResolvedValue(builtTransaction);
         mockFeeCalculatorService.computeFee.mockResolvedValue(mockFees);
 
@@ -1792,7 +1779,7 @@ describe('ClientRequestHandler - onAmountInput', () => {
         ];
 
         mockAccountsService.findById.mockResolvedValue(mockAccount);
-        mockAssetsService.getAssetsForStage.mockResolvedValue(mockAssets);
+        mockAssetsService.getAssets.mockResolvedValue(mockAssets);
         mockSendService.buildTransaction.mockResolvedValue(builtTransaction);
         mockFeeCalculatorService.computeFee.mockResolvedValue(mockFees);
 
@@ -1843,7 +1830,7 @@ describe('ClientRequestHandler - onAmountInput', () => {
         ];
 
         mockAccountsService.findById.mockResolvedValue(mockAccount);
-        mockAssetsService.getAssetsForStage.mockResolvedValue(mockAssets);
+        mockAssetsService.getAssets.mockResolvedValue(mockAssets);
 
         const result = await handler.handle(request);
 
@@ -1904,7 +1891,7 @@ describe('ClientRequestHandler - onAmountInput', () => {
         ];
 
         mockAccountsService.findById.mockResolvedValue(mockAccount);
-        mockAssetsService.getAssetsForStage.mockResolvedValue(mockAssets);
+        mockAssetsService.getAssets.mockResolvedValue(mockAssets);
         mockSendService.buildTransaction.mockResolvedValue(builtTransaction);
         mockFeeCalculatorService.computeFee.mockResolvedValue(mockFees);
 
@@ -1966,8 +1953,8 @@ describe('ClientRequestHandler - computeStakeFee', () => {
     } as unknown as jest.Mocked<AccountsService>;
 
     mockAssetsService = {
-      getAssetForStage: jest.fn(),
-      getAssetsForStage: jest.fn(),
+      getAsset: jest.fn(),
+      getAssets: jest.fn(),
     } as unknown as jest.Mocked<AssetsService>;
 
     mockSendService = {} as unknown as jest.Mocked<SendService>;
@@ -2008,7 +1995,6 @@ describe('ClientRequestHandler - computeStakeFee', () => {
       transactionsService: mockTransactionsService,
       transactionExpirationRefresherService:
         createPassThroughTransactionExpirationRefresherService(),
-      tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
     });
   });
 
@@ -2065,10 +2051,10 @@ describe('ClientRequestHandler - computeStakeFee', () => {
     const nativeAssetId = Networks[scope].nativeToken.id;
 
     // Mock native balance and resources
-    (mockAssetsService.getAssetForStage as jest.Mock).mockResolvedValue({
+    (mockAssetsService.getAsset as jest.Mock).mockResolvedValue({
       uiAmount: '100',
     });
-    mockAssetsService.getAssetsForStage.mockResolvedValue([
+    mockAssetsService.getAssets.mockResolvedValue([
       { rawAmount: '5000' }, // Bandwidth
       { rawAmount: '100000' }, // Energy
     ] as any);
@@ -2099,16 +2085,14 @@ describe('ClientRequestHandler - computeStakeFee', () => {
       'ENERGY',
       'TGJn1wnUYHJbvN88cynZbsAz2EMeZq73yx',
     );
-    expect(mockAssetsService.getAssetForStage).toHaveBeenCalledWith(
-      MigrationStage.ReadAssetsControllerWithFallback,
+    expect(mockAssetsService.getAsset).toHaveBeenCalledWith(
       TEST_ACCOUNT_ID,
       nativeAssetId,
     );
-    expect(mockAssetsService.getAssetsForStage).toHaveBeenCalledWith(
-      MigrationStage.ReadAssetsControllerWithFallback,
-      TEST_ACCOUNT_ID,
-      [Networks[scope].bandwidth.id, Networks[scope].energy.id],
-    );
+    expect(mockAssetsService.getAssets).toHaveBeenCalledWith(TEST_ACCOUNT_ID, [
+      Networks[scope].bandwidth.id,
+      Networks[scope].energy.id,
+    ]);
     // computeFee receives unsigned transaction (no signature field)
     expect(mockFeeCalculatorService.computeFee).toHaveBeenCalledWith({
       scope,
@@ -2141,7 +2125,7 @@ describe('ClientRequestHandler - computeStakeFee', () => {
     } as any);
 
     // Account has only 5 TRX
-    (mockAssetsService.getAssetForStage as jest.Mock).mockResolvedValue({
+    (mockAssetsService.getAsset as jest.Mock).mockResolvedValue({
       uiAmount: '5',
     });
 
@@ -2184,8 +2168,8 @@ describe('ClientRequestHandler - confirmSend validation', () => {
     } as unknown as jest.Mocked<AccountsService>;
 
     mockAssetsService = {
-      getAssetForStage: jest.fn(),
-      getAssetsForStage: jest.fn(),
+      getAsset: jest.fn(),
+      getAssets: jest.fn(),
     } as unknown as jest.Mocked<AssetsService>;
 
     mockSendService = {
@@ -2229,7 +2213,6 @@ describe('ClientRequestHandler - confirmSend validation', () => {
       transactionsService: mockTransactionsService,
       transactionExpirationRefresherService:
         mockTransactionExpirationRefresherService as unknown as TransactionExpirationRefresherService,
-      tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
     });
   });
 
@@ -2263,9 +2246,7 @@ describe('ClientRequestHandler - confirmSend validation', () => {
       uiAmount: '100',
       rawAmount: '100000000',
     };
-    (mockAssetsService.getAssetForStage as jest.Mock).mockResolvedValue(
-      mockAsset,
-    );
+    (mockAssetsService.getAsset as jest.Mock).mockResolvedValue(mockAsset);
 
     // validateSend returns insufficient balance
     mockSendService.validateSend.mockResolvedValue({
@@ -2326,9 +2307,7 @@ describe('ClientRequestHandler - confirmSend validation', () => {
       uiAmount: '100',
       rawAmount: '100000000',
     };
-    (mockAssetsService.getAssetForStage as jest.Mock).mockResolvedValue(
-      mockAsset,
-    );
+    (mockAssetsService.getAsset as jest.Mock).mockResolvedValue(mockAsset);
 
     // validateSend returns insufficient balance to cover fee
     mockSendService.validateSend.mockResolvedValue({
@@ -2380,15 +2359,13 @@ describe('ClientRequestHandler - confirmSend validation', () => {
       uiAmount: '100',
       rawAmount: '100000000',
     };
-    (mockAssetsService.getAssetForStage as jest.Mock).mockResolvedValue(
-      mockAsset,
-    );
+    (mockAssetsService.getAsset as jest.Mock).mockResolvedValue(mockAsset);
 
     // validateSend returns valid.
     mockSendService.validateSend.mockResolvedValue({ valid: true });
 
     // Mock the rest of the flow.
-    mockAssetsService.getAssetsForStage.mockResolvedValue([
+    mockAssetsService.getAssets.mockResolvedValue([
       { rawAmount: '1000' }, // Bandwidth
       { rawAmount: '50000' }, // Energy
     ] as any);
@@ -2531,7 +2508,7 @@ describe('ClientRequestHandler - confirmSend validation', () => {
     } as any);
 
     // Asset not found
-    (mockAssetsService.getAssetForStage as jest.Mock).mockResolvedValue(null);
+    (mockAssetsService.getAsset as jest.Mock).mockResolvedValue(null);
 
     const result = (await clientRequestHandler.handle(
       request as JsonRpcRequest,
@@ -2603,7 +2580,6 @@ describe('ClientRequestHandler - claimUnstakedTrx', () => {
       transactionsService: mockTransactionsService,
       transactionExpirationRefresherService:
         createPassThroughTransactionExpirationRefresherService(),
-      tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
     });
   });
 
@@ -2736,7 +2712,6 @@ describe('ClientRequestHandler - claimTrxStakingRewards', () => {
       transactionsService: mockTransactionsService,
       transactionExpirationRefresherService:
         createPassThroughTransactionExpirationRefresherService(),
-      tronAssetsControllerAdapter: mockTronAssetsControllerAdapter,
     });
   });
 

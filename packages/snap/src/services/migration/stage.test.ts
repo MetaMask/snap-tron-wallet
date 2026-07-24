@@ -1,14 +1,20 @@
 /* eslint-disable no-restricted-globals */
 
+import { SNAPS_ASSETS_MIGRATION_FLAG_KEYS } from '@metamask/assets-controller';
+
 import {
   MigrationStage,
   resetMigrationStageEnvForTests,
   resolveStage,
-  shouldPushSnapAssets,
 } from './stage';
-import { WalletMessengerClient } from '../../clients/wallet/WalletMessengerClient';
+import type { CoreMessengerCaller } from '../../types/core-messenger';
 
 const CHAIN_ID = 'tron:728126428';
+const TRON_FLAG_KEY = SNAPS_ASSETS_MIGRATION_FLAG_KEYS.tron;
+
+const unavailableMessenger: CoreMessengerCaller = {
+  call: jest.fn().mockRejectedValue(new Error('messenger unavailable')),
+};
 
 describe('resolveStage', () => {
   const originalEnvironment = process.env.ENVIRONMENT;
@@ -24,128 +30,124 @@ describe('resolveStage', () => {
   });
 
   it('returns Off by default when messenger is unavailable', async () => {
-    const client = new WalletMessengerClient(undefined);
-
-    expect(await resolveStage(CHAIN_ID, client)).toBe(MigrationStage.Off);
+    expect(await resolveStage(CHAIN_ID, unavailableMessenger)).toBe(
+      MigrationStage.Off,
+    );
   });
 
   it('returns ReadAssetsControllerWithFallback from remote flag', async () => {
-    const messenger = {
-      call: jest.fn().mockReturnValue({
+    const coreMessenger: CoreMessengerCaller = {
+      call: jest.fn().mockResolvedValue({
         remoteFeatureFlags: {
-          snapsAssetsMigration: {
-            stages: {
-              [CHAIN_ID]: MigrationStage.ReadAssetsControllerWithFallback,
-            },
+          [TRON_FLAG_KEY]: {
+            stage: MigrationStage.ReadAssetsControllerWithFallback,
           },
         },
       }),
     };
-    const client = new WalletMessengerClient(messenger);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(
+    expect(await resolveStage(CHAIN_ID, coreMessenger)).toBe(
       MigrationStage.ReadAssetsControllerWithFallback,
     );
   });
 
   it('returns ReadAssetsControllerWithoutFallback from remote flag', async () => {
-    const messenger = {
-      call: jest.fn().mockReturnValue({
+    const coreMessenger: CoreMessengerCaller = {
+      call: jest.fn().mockResolvedValue({
         remoteFeatureFlags: {
-          snapsAssetsMigration: {
-            stages: {
-              [CHAIN_ID]: MigrationStage.ReadAssetsControllerWithoutFallback,
-            },
+          [TRON_FLAG_KEY]: {
+            stage: MigrationStage.ReadAssetsControllerWithoutFallback,
           },
         },
       }),
     };
-    const client = new WalletMessengerClient(messenger);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(
+    expect(await resolveStage(CHAIN_ID, coreMessenger)).toBe(
       MigrationStage.ReadAssetsControllerWithoutFallback,
     );
   });
 
   it('returns ReadAssetsControllerOnly from remote flag', async () => {
-    const messenger = {
-      call: jest.fn().mockReturnValue({
+    const coreMessenger: CoreMessengerCaller = {
+      call: jest.fn().mockResolvedValue({
         remoteFeatureFlags: {
-          snapsAssetsMigration: {
-            stages: { [CHAIN_ID]: MigrationStage.ReadAssetsControllerOnly },
+          [TRON_FLAG_KEY]: {
+            stage: MigrationStage.ReadAssetsControllerOnly,
           },
         },
       }),
     };
-    const client = new WalletMessengerClient(messenger);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(
+    expect(await resolveStage(CHAIN_ID, coreMessenger)).toBe(
       MigrationStage.ReadAssetsControllerOnly,
     );
   });
 
-  it('returns Off when killSwitch is true', async () => {
-    const messenger = {
-      call: jest.fn().mockReturnValue({
+  it('parses threshold-scoped remote flag values', async () => {
+    const coreMessenger: CoreMessengerCaller = {
+      call: jest.fn().mockResolvedValue({
         remoteFeatureFlags: {
-          snapsAssetsMigration: {
-            killSwitch: true,
-            stages: { [CHAIN_ID]: MigrationStage.ReadAssetsControllerOnly },
+          [TRON_FLAG_KEY]: {
+            name: 'variation',
+            value: {
+              featureVersion: '1',
+              minimumSnapVersion: '1.0.0',
+              stage: MigrationStage.ReadAssetsControllerWithFallback,
+            },
           },
         },
       }),
     };
-    const client = new WalletMessengerClient(messenger);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(MigrationStage.Off);
+    expect(await resolveStage(CHAIN_ID, coreMessenger)).toBe(
+      MigrationStage.ReadAssetsControllerWithFallback,
+    );
   });
 
   it('returns Off when remote flag is missing', async () => {
-    const messenger = {
-      call: jest.fn().mockReturnValue({
+    const coreMessenger: CoreMessengerCaller = {
+      call: jest.fn().mockResolvedValue({
         remoteFeatureFlags: {},
       }),
     };
-    const client = new WalletMessengerClient(messenger);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(MigrationStage.Off);
+    expect(await resolveStage(CHAIN_ID, coreMessenger)).toBe(
+      MigrationStage.Off,
+    );
   });
 
   it('returns Off for malformed remote flag values', async () => {
-    const messenger = {
-      call: jest.fn().mockReturnValue({
+    const coreMessenger: CoreMessengerCaller = {
+      call: jest.fn().mockResolvedValue({
         remoteFeatureFlags: {
-          snapsAssetsMigration: {
-            stages: { [CHAIN_ID]: 99 },
+          [TRON_FLAG_KEY]: {
+            stage: 99,
           },
         },
       }),
     };
-    const client = new WalletMessengerClient(messenger);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(MigrationStage.Off);
+    expect(await resolveStage(CHAIN_ID, coreMessenger)).toBe(
+      MigrationStage.Off,
+    );
   });
 
   it('falls back to TRON_ASSETS_MIGRATION_STAGE in dev when messenger is unavailable', async () => {
     process.env.TRON_ASSETS_MIGRATION_STAGE =
       'read-assets-controller-with-fallback';
-    const client = new WalletMessengerClient(undefined);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(
+    expect(await resolveStage(CHAIN_ID, unavailableMessenger)).toBe(
       MigrationStage.ReadAssetsControllerWithFallback,
     );
   });
 
   it('falls back to env when messenger read fails in dev', async () => {
     process.env.TRON_ASSETS_MIGRATION_STAGE = '2';
-    const messenger = {
-      call: jest.fn().mockImplementation(() => {
-        throw new Error('messenger unavailable');
-      }),
+    const coreMessenger: CoreMessengerCaller = {
+      call: jest.fn().mockRejectedValue(new Error('messenger unavailable')),
     };
-    const client = new WalletMessengerClient(messenger);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(
+    expect(await resolveStage(CHAIN_ID, coreMessenger)).toBe(
       MigrationStage.ReadAssetsControllerWithoutFallback,
     );
   });
@@ -153,17 +155,9 @@ describe('resolveStage', () => {
   it('ignores env override in production', async () => {
     process.env.ENVIRONMENT = 'production';
     process.env.TRON_ASSETS_MIGRATION_STAGE = '3';
-    const client = new WalletMessengerClient(undefined);
 
-    expect(await resolveStage(CHAIN_ID, client)).toBe(MigrationStage.Off);
-  });
-});
-
-describe('shouldPushSnapAssets', () => {
-  it('returns false only when migration is off', () => {
-    expect(shouldPushSnapAssets(MigrationStage.Off)).toBe(false);
-    expect(
-      shouldPushSnapAssets(MigrationStage.ReadAssetsControllerWithFallback),
-    ).toBe(true);
+    expect(await resolveStage(CHAIN_ID, unavailableMessenger)).toBe(
+      MigrationStage.Off,
+    );
   });
 });

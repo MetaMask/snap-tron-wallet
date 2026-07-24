@@ -1,3 +1,4 @@
+import type { Asset } from '@metamask/assets-controller';
 import {
   KeyringEvent,
   type AccountAssetListUpdatedEvent,
@@ -68,11 +69,10 @@ import {
 } from '../../constants';
 import { configProvider } from '../../context';
 import type { AssetEntity } from '../../entities/assets';
-import type { SnapAssetUpdate } from '../../types/wallet-messenger';
+import type { CoreMessengerCaller } from '../../types/core-messenger';
 import { toUiAmount } from '../../utils/conversion';
 import { createPrefixedLogger, type ILogger } from '../../utils/logger';
-import { MigrationStage } from '../migration/stage';
-import type { TronAssetsControllerAdapter } from '../migration/TronAssetsControllerAdapter';
+import { MigrationStage, type StageResolver } from '../migration/stage';
 import type { State, UnencryptedStateValue } from '../state/State';
 
 /**
@@ -99,6 +99,19 @@ type NormalizedAccountData = {
   stakingRewards: number;
 };
 
+const SPECIAL_ASSET_SET = new Set<string>(SPECIAL_ASSETS);
+
+/**
+ * Checks whether an asset is a Tron-specific pseudo-asset that remains owned
+ * by the Snap during the AssetsController migration.
+ *
+ * @param assetId - CAIP-19 asset ID.
+ * @returns Whether the asset is special.
+ */
+export function isSpecialAsset(assetId: string): boolean {
+  return SPECIAL_ASSET_SET.has(assetId);
+}
+
 export class AssetsService {
   readonly #logger: ILogger;
 
@@ -116,7 +129,9 @@ export class AssetsService {
 
   readonly #snapClient: SnapClient;
 
-  readonly #adapter: TronAssetsControllerAdapter;
+  readonly #coreMessenger: CoreMessengerCaller;
+
+  readonly #resolveStage: StageResolver;
 
   readonly cacheTtlsMilliseconds: {
     fiatExchangeRates: number;
@@ -133,7 +148,8 @@ export class AssetsService {
     priceApiClient,
     tokenApiClient,
     snapClient,
-    tronAssetsControllerAdapter,
+    coreMessenger,
+    resolveStage,
   }: {
     logger: ILogger;
     assetsRepository: AssetsRepository;
@@ -143,7 +159,8 @@ export class AssetsService {
     priceApiClient: PriceApiClient;
     tokenApiClient: TokenApiClient;
     snapClient: SnapClient;
-    tronAssetsControllerAdapter: TronAssetsControllerAdapter;
+    coreMessenger: CoreMessengerCaller;
+    resolveStage: StageResolver;
   }) {
     this.#logger = createPrefixedLogger(logger, '[🪙 AssetsService]');
     this.#assetsRepository = assetsRepository;
@@ -153,7 +170,8 @@ export class AssetsService {
     this.#priceApiClient = priceApiClient;
     this.#tokenApiClient = tokenApiClient;
     this.#snapClient = snapClient;
-    this.#adapter = tronAssetsControllerAdapter;
+    this.#coreMessenger = coreMessenger;
+    this.#resolveStage = resolveStage;
 
     const { cacheTtlsMilliseconds } = configProvider.get().priceApi;
     this.cacheTtlsMilliseconds = cacheTtlsMilliseconds;
@@ -187,7 +205,21 @@ export class AssetsService {
     );
   }
 
-  async getAssetForStage(
+  async getAsset(
+    accountId: string,
+    assetId: string,
+  ): Promise<AssetEntity | null> {
+    if (isSpecialAsset(assetId)) {
+      return this.getAssetByAccountId(accountId, assetId);
+    }
+
+    const { chainId } = parseCaipAssetType(assetId as CaipAssetType);
+    const stage = await this.#resolveStage(chainId);
+
+    return this.#getAssetForStage(stage, accountId, assetId);
+  }
+
+  async #getAssetForStage(
     stage: MigrationStage,
     accountId: string,
     assetId: string,
@@ -196,7 +228,7 @@ export class AssetsService {
       case MigrationStage.Off:
         return this.getAssetByAccountId(accountId, assetId);
       case MigrationStage.ReadAssetsControllerWithFallback: {
-        const controllerAsset = await this.#adapter.getAsset(
+        const controllerAsset = await this.#getControllerAsset(
           accountId,
           assetId,
         );
@@ -219,7 +251,7 @@ export class AssetsService {
         let asset: AssetEntity | null;
 
         try {
-          asset = await this.#adapter.getAsset(accountId, assetId);
+          asset = await this.#getControllerAsset(accountId, assetId);
         } catch (error) {
           this.#logger.error('Assets controller read failed without fallback', {
             accountId,
@@ -247,84 +279,80 @@ export class AssetsService {
         return asset;
       }
       case MigrationStage.ReadAssetsControllerOnly:
-        return await this.#adapter.getAsset(accountId, assetId);
+        return await this.#getControllerAsset(accountId, assetId);
       default:
         return this.getAssetByAccountId(accountId, assetId);
     }
   }
 
-  /**
-   * Builds the complete controller snapshot for an account and network.
-   *
-   * Special assets are included even when the refresh did not return them, so
-   * the controller always receives their zero balances and display metadata.
-   *
-   * @param account - The owning keyring account.
-   * @param scope - Network associated with this refresh.
-   * @param assets - Assets returned by the refresh.
-   * @returns Asset update groups ready for AssetsController.
-   */
-  buildControllerSnapshot(
-    account: KeyringAccount,
-    scope: Network,
-    assets: AssetEntity[],
-  ): SnapAssetUpdate[][] {
-    const assetsByType = new Map<string, AssetEntity>(
-      assets
-        .filter(
-          (asset) =>
-            asset.keyringAccountId === account.id && asset.network === scope,
-        )
-        .map((asset) => [asset.assetType, asset]),
-    );
-    const specialAssetIds = SPECIAL_ASSETS.filter((assetId) =>
-      assetId.startsWith(`${scope}/`),
-    );
-
-    for (const assetId of specialAssetIds) {
-      if (!assetsByType.has(assetId)) {
-        const metadata = TokenMetadata[assetId as keyof typeof TokenMetadata];
-
-        assetsByType.set(assetId, {
-          assetType: assetId,
-          keyringAccountId: account.id,
-          network: scope,
-          symbol: metadata.symbol,
-          decimals: metadata.decimals,
-          rawAmount: '0',
-          uiAmount: '0',
-          iconUrl: metadata.iconUrl,
-        } as AssetEntity);
-      }
-    }
-
-    return [
-      [...assetsByType.values()].map((asset) => {
-        const metadata =
-          TokenMetadata[asset.assetType as keyof typeof TokenMetadata];
-
-        return {
-          assetId: asset.assetType,
-          amount: asset.rawAmount,
-          metadata: {
-            symbol: asset.symbol,
-            name: metadata?.name ?? asset.symbol,
-            decimals: asset.decimals,
-            ...(asset.iconUrl ? { image: asset.iconUrl } : {}),
-          },
-        };
-      }),
-    ];
-  }
-
-  async getAssetsForStage(
-    stage: MigrationStage,
+  async getAssets(
     accountId: string,
     assetIds: string[],
   ): Promise<(AssetEntity | null)[]> {
     return Promise.all(
-      assetIds.map(async (id) => this.getAssetForStage(stage, accountId, id)),
+      assetIds.map(async (id) => this.getAsset(accountId, id)),
     );
+  }
+
+  async getKeyringAssetsByAccountId(accountId: string): Promise<AssetEntity[]> {
+    const assets = await this.#assetsRepository.getByAccountId(accountId);
+    const stages = new Map<Network, MigrationStage>();
+
+    await Promise.all(
+      [...new Set(assets.map((asset) => asset.network))].map(
+        async (network) => {
+          stages.set(network, await this.#resolveStage(network));
+        },
+      ),
+    );
+
+    return assets.filter(
+      (asset) =>
+        stages.get(asset.network) === MigrationStage.Off ||
+        isSpecialAsset(asset.assetType),
+    );
+  }
+
+  async #getControllerAsset(
+    accountId: string,
+    assetId: string,
+  ): Promise<AssetEntity | null> {
+    const result = await this.#coreMessenger.call(
+      'AssetsController:getAsset',
+      accountId,
+      assetId as Asset['id'],
+    );
+
+    if (!result) {
+      return null;
+    }
+
+    return this.#mapControllerAssetToEntity(accountId, assetId, result);
+  }
+
+  #mapControllerAssetToEntity(
+    accountId: string,
+    assetId: string,
+    result: Asset,
+  ): AssetEntity {
+    const { chainId } = parseCaipAssetType(assetId as CaipAssetType);
+    const knownMetadata = TokenMetadata[assetId as keyof typeof TokenMetadata];
+
+    const decimals = result.metadata.decimals ?? knownMetadata?.decimals ?? 0;
+    const symbol = result.metadata.symbol ?? knownMetadata?.symbol ?? '';
+    const iconUrl = result.metadata.image ?? knownMetadata?.iconUrl ?? '';
+    const { amount } = result.balance;
+
+    return {
+      assetType: assetId,
+      keyringAccountId: accountId,
+      network: chainId as Network,
+      symbol,
+      decimals,
+      rawAmount: amount,
+      uiAmount: toUiAmount(amount, decimals).toString(),
+      iconUrl,
+    } as AssetEntity;
   }
 
   /**
@@ -351,6 +379,11 @@ export class AssetsService {
     scope: Network,
     account: KeyringAccount,
   ): Promise<AssetEntity[]> {
+    const stage = await this.#resolveStage(scope);
+    if (stage >= MigrationStage.ReadAssetsControllerOnly) {
+      return this.#fetchSpecialAssetsAndBalancesForAccount(scope, account);
+    }
+
     this.#logger.info('Fetching assets and balances by account', {
       account,
       scope,
@@ -414,6 +447,35 @@ export class AssetsService {
       assetsMetadata,
     );
     return this.#filterTokensWithoutPriceData(enrichedAssets, spotPrices);
+  }
+
+  async #fetchSpecialAssetsAndBalancesForAccount(
+    scope: Network,
+    account: KeyringAccount,
+  ): Promise<AssetEntity[]> {
+    this.#logger.info('Fetching special assets and balances by account', {
+      account,
+      scope,
+    });
+
+    const [
+      tronAccountInfoRequest,
+      tronAccountResourcesRequest,
+      stakingRewardsRequest,
+    ] = await Promise.allSettled([
+      this.#trongridApiClient.getAccountInfoByAddress(scope, account.address),
+      this.#tronHttpClient.getAccountResources(scope, account.address),
+      this.#tronHttpClient.getReward(scope, account.address),
+    ]);
+
+    const accountData = this.#buildAccountData({
+      tronAccountInfoRequest,
+      tronAccountResourcesRequest,
+      trc20BalancesFallback: [],
+      stakingRewardsRequest,
+    });
+
+    return this.#extractSpecialAssets(account, scope, accountData);
   }
 
   /**
@@ -525,6 +587,29 @@ export class AssetsService {
       this.#extractStakingRewardsAsset(account, scope, data.stakingRewards),
       ...this.#extractTrc10Assets(account, scope, data.trc10Balances),
       ...this.#extractTrc20Assets(account, scope, data.trc20Balances),
+      ...this.#extractBandwidth({
+        account,
+        scope,
+        tronAccountResources: data.resources,
+      }),
+      ...this.#extractEnergy({
+        account,
+        scope,
+        tronAccountResources: data.resources,
+      }),
+    ];
+  }
+
+  #extractSpecialAssets(
+    account: KeyringAccount,
+    scope: Network,
+    data: NormalizedAccountData,
+  ): AssetEntity[] {
+    return [
+      ...this.#extractStakedNativeAssets(account, scope, data.stakedData),
+      this.#extractReadyForWithdrawalAsset(account, scope, data.stakedData),
+      this.#extractInLockPeriodAsset(account, scope, data.stakedData),
+      this.#extractStakingRewardsAsset(account, scope, data.stakingRewards),
       ...this.#extractBandwidth({
         account,
         scope,
@@ -1409,12 +1494,23 @@ export class AssetsService {
   async saveMany(assets: AssetEntity[]): Promise<void> {
     this.#logger.info('Saving assets', assets);
 
-    if (!(await this.#shouldPersistAndEmitKeyringEvents(assets))) {
-      this.#logger.info(
-        'Asset tracking, persistence, and keyring events disabled for controller-only stage',
-      );
-      return;
-    }
+    const stages = new Map<Network, MigrationStage>();
+    await Promise.all(
+      [...new Set(assets.map((asset) => asset.network))].map(
+        async (network) => {
+          stages.set(network, await this.#resolveStage(network));
+        },
+      ),
+    );
+
+    const shouldEmitAsset = (asset: AssetEntity): boolean =>
+      stages.get(asset.network) === MigrationStage.Off ||
+      isSpecialAsset(asset.assetType);
+    const isTrackedInSnapshot = (asset: AssetEntity): boolean =>
+      (stages.get(asset.network) ?? MigrationStage.Off) <
+        MigrationStage.ReadAssetsControllerOnly ||
+      isSpecialAsset(asset.assetType);
+    const assetsToPersist = assets.filter(isTrackedInSnapshot);
 
     /**
      * Should we save the assets incrementally?
@@ -1445,7 +1541,9 @@ export class AssetsService {
     );
 
     const incomingAssetKeys = new Set(
-      assets.map((asset) => `${asset.keyringAccountId}:${asset.assetType}`),
+      assetsToPersist.map(
+        (asset) => `${asset.keyringAccountId}:${asset.assetType}`,
+      ),
     );
 
     // A saved asset is considered disappeared only if its network was part of
@@ -1457,7 +1555,8 @@ export class AssetsService {
 
       if (
         !syncedNetworks?.has(savedAsset.network) ||
-        isEssentialAsset(savedAsset)
+        isEssentialAsset(savedAsset) ||
+        !isTrackedInSnapshot(savedAsset)
       ) {
         return false;
       }
@@ -1466,6 +1565,8 @@ export class AssetsService {
         `${savedAsset.keyringAccountId}:${savedAsset.assetType}`,
       );
     });
+    const emittedAssets = assets.filter(shouldEmitAsset);
+    const emittedDisappearedAssets = disappearedAssets.filter(shouldEmitAsset);
 
     // Notify the extension about the new assets in a single event
     const isNew = (asset: AssetEntity): boolean =>
@@ -1506,7 +1607,7 @@ export class AssetsService {
     //    snapshot entirely
     // 2. fold in the current assets to report additions and explicit zero-balance
     //    removals in the same event
-    const assetListUpdatedPayload = disappearedAssets.reduce<
+    const assetListUpdatedPayload = emittedDisappearedAssets.reduce<
       AccountAssetListUpdatedEvent['params']['assets']
     >(
       (acc, asset) => ({
@@ -1522,7 +1623,7 @@ export class AssetsService {
       {},
     );
 
-    for (const asset of assets) {
+    for (const asset of emittedAssets) {
       // Merge the current snapshot into the pre-seeded payload so each account
       // ends up with one consolidated added/removed diff.
       assetListUpdatedPayload[asset.keyringAccountId] = {
@@ -1563,22 +1664,30 @@ export class AssetsService {
       uiAmount: '0',
     }));
 
-    const assetsToSave = [...assets, ...removedAssetsWithZeroBalance].filter(
-      (asset) =>
-        isIncremental
-          ? removedAssetsWithZeroBalance.some(
-              (removedAsset) =>
-                removedAsset.keyringAccountId === asset.keyringAccountId &&
-                removedAsset.assetType === asset.assetType,
-            ) || hasChanged(asset)
-          : true,
+    const assetsToSave = [
+      ...assetsToPersist,
+      ...removedAssetsWithZeroBalance,
+    ].filter((asset) =>
+      isIncremental
+        ? removedAssetsWithZeroBalance.some(
+            (removedAsset) =>
+              removedAsset.keyringAccountId === asset.keyringAccountId &&
+              removedAsset.assetType === asset.assetType,
+          ) || hasChanged(asset)
+        : true,
     );
     // Save assets using repository
-    await this.#assetsRepository.saveMany(assetsToSave);
+    if (assetsToSave.length > 0) {
+      await this.#assetsRepository.saveMany(assetsToSave);
+    }
 
     // Broadcast the current snapshot plus synthetic zero-balance removals so the
     // client can reconcile both visible assets and cached balances in one pass.
-    const balancesUpdatedPayload = assetsToSave.reduce<
+    const assetsToEmit = [
+      ...emittedAssets,
+      ...removedAssetsWithZeroBalance.filter(shouldEmitAsset),
+    ];
+    const balancesUpdatedPayload = assetsToEmit.reduce<
       AccountBalancesUpdatedEvent['params']['balances']
     >(
       (acc, asset) => ({
@@ -1605,19 +1714,6 @@ export class AssetsService {
         balances: balancesUpdatedPayload,
       });
     }
-  }
-
-  async #shouldPersistAndEmitKeyringEvents(
-    assets: AssetEntity[],
-  ): Promise<boolean> {
-    const networks = [...new Set(assets.map((asset) => asset.network))];
-    const stages = await Promise.all(
-      networks.map(async (network) => this.#adapter.getMigrationStage(network)),
-    );
-
-    return stages.every(
-      (stage) => stage < MigrationStage.ReadAssetsControllerOnly,
-    );
   }
 
   async getAll(): Promise<AssetEntity[]> {
