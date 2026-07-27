@@ -4,19 +4,16 @@ import { KeyringEvent } from '@metamask/keyring-api';
 import { emitSnapKeyringEvent } from '@metamask/keyring-snap-sdk';
 
 import type { AssetsRepository } from './AssetsRepository';
+import { CoreAssetsAdapter } from './CoreAssetsAdapter';
+import type { SnapAssetsAdapter } from './SnapAssetsAdapter';
 import type { NativeCaipAssetType, TokenCaipAssetType } from './types';
 import type { PriceApiClient } from '../../clients/price-api/PriceApiClient';
-import type { SpotPrices } from '../../clients/price-api/types';
 import type { SnapClient } from '../../clients/snap/SnapClient';
-import type { TokenApiClient } from '../../clients/token-api/TokenApiClient';
-import type { AccountResources, TronHttpClient } from '../../clients/tron-http';
-import { TrongridAccountNotFoundError } from '../../clients/trongrid/errors';
-import { type TrongridApiClient } from '../../clients/trongrid/TrongridApiClient';
-import type { Trc20Balance, TronAccount } from '../../clients/trongrid/types';
 import {
+  ESSENTIAL_ASSETS,
   KnownCaip19Id,
   Network,
-  SPECIAL_ASSETS,
+  SNAP_OWNED_ASSETS,
   TokenMetadata,
 } from '../../constants';
 import type { AssetEntity } from '../../entities/assets';
@@ -82,7 +79,7 @@ jest.mock('../../context', () => ({
             historicalPrices: 3600000,
           },
         },
-        activeNetworks: [],
+        activeNetworks: ['tron:728126428'],
       };
     },
   },
@@ -107,103 +104,24 @@ const mockAccount: KeyringAccount = {
   scopes: ['tron:728126428'],
 };
 
-const emptyAccountResources: AccountResources = {
-  freeNetUsed: 0,
-  freeNetLimit: 0,
-  NetLimit: 0,
-  TotalNetLimit: 0,
-  TotalNetWeight: 0,
-  tronPowerUsed: 0,
-  tronPowerLimit: 0,
-  TotalEnergyLimit: 0,
-  TotalEnergyWeight: 0,
-};
+const fetchAccountAssetsByService = new WeakMap<object, jest.Mock>();
 
 /**
- * Creates properly typed SpotPrices for tests.
+ * Runs the public synchronization workflow with a specified adapter snapshot.
  *
- * @param entries - Map of asset ID to price info.
- * @returns SpotPrices object.
+ * @param assetsService - Service under test.
+ * @param assets - Assets returned by the Snap adapter.
  */
-const createSpotPrices = (
-  entries: Record<string, { id: string; price: number }>,
-): SpotPrices =>
-  Object.fromEntries(
-    Object.entries(entries).map(([key, value]) => [
-      key,
-      { id: value.id, price: value.price },
-    ]),
-  );
-
-/**
- * Creates a properly typed TronAccount for tests.
- * Uses snake_case property names to match Tron API response format.
- *
- * @param overrides - Partial TronAccount with required address.
- * @returns A complete TronAccount.
- */
-/* eslint-disable @typescript-eslint/naming-convention */
-const createMockTronAccount = (
-  overrides: Partial<TronAccount> & { address: string },
-): TronAccount => ({
-  owner_permission: { keys: [], threshold: 1, permission_name: 'owner' },
-  account_resource: {
-    energy_window_optimized: false,
-    energy_window_size: 0,
-  },
-  active_permission: [],
-  create_time: 0,
-  latest_opration_time: 0,
-  frozenV2: [],
-  unfrozenV2: [],
-  balance: 0,
-  trc20: [],
-  latest_consume_free_time: 0,
-  votes: [],
-  latest_withdraw_time: 0,
-  net_window_size: 0,
-  net_window_optimized: false,
-  ...overrides,
-});
-/* eslint-enable @typescript-eslint/naming-convention */
-
-// Convenience alias used by bandwidth/energy tests
-const minimalTronAccount = createMockTronAccount({
-  address: 'TGJn1wnUYHJbvN88cynZbsAz2EMeZq73yx',
-});
-
-/**
- * Builds a mock AccountResources object matching the shape returned by
- * POST https://api.trongrid.io/wallet/getaccountresource.
- *
- * The Tron full node omits fields with zero values, so all
- * account-level fields are optional. Network-level totals use
- * sensible mainnet defaults.
- *
- * @see https://developers.tron.network/reference/getaccountresource
- * @param overrides - Account-specific fields to set.
- * @returns A mock AccountResources object.
- */
-function getMockAccountResources(overrides: Record<string, number> = {}) {
-  return {
-    freeNetLimit: 600,
-    TotalNetLimit: 0,
-    TotalNetWeight: 0,
-    TotalEnergyLimit: 0,
-    TotalEnergyWeight: 0,
-    ...overrides,
-  };
-}
-
-/**
- * Finds an asset by its CAIP-19 asset type.
- *
- * @param assets - The list of assets to search.
- * @param assetType - The CAIP-19 asset type to match.
- * @returns The matching asset, or undefined.
- */
-function findAsset(assets: AssetEntity[], assetType: KnownCaip19Id) {
-  return assets.find((a: AssetEntity) => a.assetType === assetType);
+async function synchronizeAssets(
+  assetsService: InstanceType<typeof AssetsService>,
+  assets: AssetEntity[],
+): Promise<void> {
+  const fetchAccountAssets = fetchAccountAssetsByService.get(assetsService);
+  if (!fetchAccountAssets) {
+    throw new Error('Missing fetchAccountAssets mock');
+  }
+  fetchAccountAssets.mockResolvedValueOnce(assets);
+  await assetsService.synchronizeAccounts([mockAccount]);
 }
 
 type WithAssetsServiceCallback<ReturnValue> = (payload: {
@@ -218,22 +136,14 @@ type WithAssetsServiceCallback<ReturnValue> = (payload: {
     >
   >;
   mockState: MockState;
-  mockTrongridApiClient: jest.Mocked<
-    Pick<
-      TrongridApiClient,
-      'getAccountInfoByAddress' | 'getTrc20BalancesByAddress'
-    >
-  >;
-  mockTronHttpClient: jest.Mocked<
-    Pick<TronHttpClient, 'getAccountResources' | 'getReward'>
-  >;
   mockPriceApiClient: jest.Mocked<
     Pick<
       PriceApiClient,
       'getFiatExchangeRates' | 'getHistoricalPrices' | 'getMultipleSpotPrices'
     >
   >;
-  mockTokenApiClient: jest.Mocked<Pick<TokenApiClient, 'getTokensMetadata'>>;
+  mockFetchAccountAssets: jest.Mock;
+  mockGetAssetsMetadata: jest.Mock;
   mockSnapClient: jest.Mocked<Pick<SnapClient, 'trackError'>>;
   mockCoreMessenger: { call: jest.Mock };
   mockResolveStage: jest.MockedFunction<
@@ -273,23 +183,6 @@ async function withAssetsService<ReturnValue>(
     setKeyWith: jest.fn().mockResolvedValue(undefined),
   };
 
-  const mockTrongridApiClient: jest.Mocked<
-    Pick<
-      TrongridApiClient,
-      'getAccountInfoByAddress' | 'getTrc20BalancesByAddress'
-    >
-  > = {
-    getAccountInfoByAddress: jest.fn(),
-    getTrc20BalancesByAddress: jest.fn(),
-  };
-
-  const mockTronHttpClient: jest.Mocked<
-    Pick<TronHttpClient, 'getAccountResources' | 'getReward'>
-  > = {
-    getAccountResources: jest.fn(),
-    getReward: jest.fn().mockResolvedValue(0),
-  };
-
   const mockPriceApiClient: jest.Mocked<
     Pick<
       PriceApiClient,
@@ -299,12 +192,6 @@ async function withAssetsService<ReturnValue>(
     getFiatExchangeRates: jest.fn(),
     getHistoricalPrices: jest.fn(),
     getMultipleSpotPrices: jest.fn().mockResolvedValue({}),
-  };
-
-  const mockTokenApiClient: jest.Mocked<
-    Pick<TokenApiClient, 'getTokensMetadata'>
-  > = {
-    getTokensMetadata: jest.fn().mockResolvedValue({}),
   };
 
   const mockSnapClient: jest.Mocked<Pick<SnapClient, 'trackError'>> = {
@@ -318,28 +205,51 @@ async function withAssetsService<ReturnValue>(
   const mockResolveStage = jest
     .fn<Promise<MigrationStage>, [string]>()
     .mockResolvedValue(MigrationStage.Off);
+  const mockFetchAccountAssets = jest.fn().mockResolvedValue([]);
+  const mockGetAssetsMetadata = jest.fn().mockResolvedValue({});
 
   const assetsService = new AssetsService({
     logger: mockLogger,
-    assetsRepository: mockAssetsRepository,
-    state: mockState,
-    trongridApiClient: mockTrongridApiClient,
-    tronHttpClient: mockTronHttpClient,
     priceApiClient: mockPriceApiClient,
-    tokenApiClient: mockTokenApiClient,
     snapClient: mockSnapClient,
-    coreMessenger: mockCoreMessenger as CoreMessengerCaller,
+    snapAssetsAdapter: {
+      getAccountAsset: mockAssetsRepository.getByAccountIdAndAssetType,
+      getAccountAssetsByIds: jest.fn(
+        async (accountId: string, assetIds: string[]) =>
+          Promise.all(
+            assetIds.map(async (assetId: string) =>
+              mockAssetsRepository.getByAccountIdAndAssetType(
+                accountId,
+                assetId,
+              ),
+            ),
+          ),
+      ),
+      listAccountAssets: mockAssetsRepository.getByAccountId,
+      listAllAssets: jest.fn(async () => {
+        const assetsByAccount = (await mockState.getKey('assets')) as
+          | Record<string, AssetEntity[]>
+          | undefined;
+        return Object.values(assetsByAccount ?? {}).flat();
+      }),
+      saveAssets: mockAssetsRepository.saveMany,
+      fetchAccountAssets: mockFetchAccountAssets,
+      getAssetsMetadata: mockGetAssetsMetadata,
+    } as unknown as SnapAssetsAdapter,
+    coreAssetsAdapter: new CoreAssetsAdapter(
+      mockCoreMessenger as CoreMessengerCaller,
+    ),
     resolveStage: mockResolveStage,
   });
+  fetchAccountAssetsByService.set(assetsService, mockFetchAccountAssets);
 
   return await testFunction({
     assetsService,
     mockAssetsRepository,
     mockState,
-    mockTrongridApiClient,
-    mockTronHttpClient,
     mockPriceApiClient,
-    mockTokenApiClient,
+    mockFetchAccountAssets,
+    mockGetAssetsMetadata,
     mockSnapClient,
     mockCoreMessenger,
     mockResolveStage,
@@ -351,1273 +261,6 @@ describe('AssetsService', () => {
     it('identifies ISO 4217 asset IDs', () => {
       expect(AssetsService.isFiat('swift:0/iso4217:USD')).toBe(true);
       expect(AssetsService.isFiat(KnownCaip19Id.TrxMainnet)).toBe(false);
-    });
-  });
-
-  describe('repository reads', () => {
-    it('delegates account and asset queries to the repository', async () => {
-      await withAssetsService(
-        async ({ assetsService, mockAssetsRepository }) => {
-          const asset: AssetEntity = {
-            assetType: KnownCaip19Id.TrxMainnet,
-            keyringAccountId: mockAccount.id,
-            network: Network.Mainnet,
-            symbol: 'TRX',
-            decimals: 6,
-            rawAmount: '1000000',
-            uiAmount: '1',
-            iconUrl: '',
-          };
-
-          mockAssetsRepository.getByAccountId.mockResolvedValue([asset]);
-          mockAssetsRepository.getByAccountIdAndAssetTypes.mockResolvedValue([
-            asset,
-          ]);
-          mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
-            asset,
-          );
-
-          expect(
-            await assetsService.getAllAssetsByAccountId(mockAccount.id),
-          ).toStrictEqual([asset]);
-          expect(
-            await assetsService.getAssetsByAccountId(mockAccount.id, [
-              asset.assetType,
-            ]),
-          ).toStrictEqual([asset]);
-          expect(
-            await assetsService.getAssetByAccountId(
-              mockAccount.id,
-              asset.assetType,
-            ),
-          ).toStrictEqual(asset);
-        },
-      );
-    });
-  });
-
-  describe('fetchAssetsAndBalancesForAccount', () => {
-    describe('inactive account fallback', () => {
-      it('falls back to TRC20 balance endpoint when account info fails (inactive account)', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-            mockPriceApiClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockRejectedValue(
-              new TrongridAccountNotFoundError(),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              emptyAccountResources,
-            );
-
-            const trc20Balances = [
-              { TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t: '24249143' },
-            ];
-            mockTrongridApiClient.getTrc20BalancesByAddress.mockResolvedValue(
-              trc20Balances,
-            );
-
-            const trc20AssetId = `${String(Network.Mainnet)}/trc20:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`;
-            mockPriceApiClient.getMultipleSpotPrices.mockResolvedValue(
-              createSpotPrices({
-                [trc20AssetId]: { id: trc20AssetId, price: 1.0 },
-              }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              mockTrongridApiClient.getTrc20BalancesByAddress,
-            ).toHaveBeenCalledWith(Network.Mainnet, mockAccount.address);
-
-            const trxAsset = assets.find(
-              (asset: AssetEntity) =>
-                asset.assetType === KnownCaip19Id.TrxMainnet,
-            );
-            expect(trxAsset).toBeDefined();
-            expect(trxAsset?.rawAmount).toBe('0');
-
-            const expectedTrc20AssetType = `${String(Network.Mainnet)}/trc20:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`;
-            const trc20Asset = assets.find(
-              (asset: AssetEntity) =>
-                // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-comparison
-                asset.assetType === expectedTrc20AssetType,
-            );
-            expect(trc20Asset).toBeDefined();
-            expect(trc20Asset?.rawAmount).toBe('24249143');
-          },
-        );
-      });
-
-      it('returns zero TRX and resources when fallback also returns empty', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockRejectedValue(
-              new TrongridAccountNotFoundError(),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              emptyAccountResources,
-            );
-            mockTrongridApiClient.getTrc20BalancesByAddress.mockResolvedValue(
-              [],
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              mockTrongridApiClient.getTrc20BalancesByAddress,
-            ).toHaveBeenCalledWith(Network.Mainnet, mockAccount.address);
-
-            const trxAsset = assets.find(
-              (asset: AssetEntity) =>
-                asset.assetType === KnownCaip19Id.TrxMainnet,
-            );
-            expect(trxAsset).toBeDefined();
-            expect(trxAsset?.rawAmount).toBe('0');
-
-            const bandwidthAsset = assets.find(
-              (asset: AssetEntity) =>
-                asset.assetType === KnownCaip19Id.BandwidthMainnet,
-            );
-            const energyAsset = assets.find(
-              (asset: AssetEntity) =>
-                asset.assetType === KnownCaip19Id.EnergyMainnet,
-            );
-            expect(bandwidthAsset).toBeDefined();
-            expect(energyAsset).toBeDefined();
-          },
-        );
-      });
-
-      it('gracefully handles fallback endpoint failure', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockRejectedValue(
-              new TrongridAccountNotFoundError(),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              emptyAccountResources,
-            );
-            mockTrongridApiClient.getTrc20BalancesByAddress.mockRejectedValue(
-              new Error('Network error'),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const trxAsset = assets.find(
-              (asset: AssetEntity) =>
-                asset.assetType === KnownCaip19Id.TrxMainnet,
-            );
-            expect(trxAsset).toBeDefined();
-            expect(trxAsset?.rawAmount).toBe('0');
-          },
-        );
-      });
-
-      it('tracks fallback endpoint errors', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockSnapClient,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const error = new Error('Network error');
-
-            mockTrongridApiClient.getAccountInfoByAddress.mockRejectedValue(
-              new Error('Account not found or no data returned'),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              emptyAccountResources,
-            );
-            mockTrongridApiClient.getTrc20BalancesByAddress.mockRejectedValue(
-              error,
-            );
-
-            await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(mockSnapClient.trackError).toHaveBeenCalledWith(error);
-          },
-        );
-      });
-
-      it('filters out TRC20 tokens without price data from inactive account', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-            mockPriceApiClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockRejectedValue(
-              new TrongridAccountNotFoundError(),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              emptyAccountResources,
-            );
-
-            const trc20BalancesWithSpam: Trc20Balance[] = [
-              { TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t: '24249143' }, // USDT - has price
-              { TSpamToken123456789: '1000000000' }, // Spam token - no price
-            ];
-            mockTrongridApiClient.getTrc20BalancesByAddress.mockResolvedValue(
-              trc20BalancesWithSpam,
-            );
-
-            const usdtAssetId = `${String(Network.Mainnet)}/trc20:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`;
-            mockPriceApiClient.getMultipleSpotPrices.mockResolvedValue(
-              createSpotPrices({
-                [usdtAssetId]: { id: usdtAssetId, price: 1.0 },
-              }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const usdtAssetType = `${String(Network.Mainnet)}/trc20:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`;
-            const usdtAsset = assets.find(
-              // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-comparison
-              (asset: AssetEntity) => asset.assetType === usdtAssetType,
-            );
-            expect(usdtAsset).toBeDefined();
-
-            const spamAssetType = `${String(Network.Mainnet)}/trc20:TSpamToken123456789`;
-            const spamAsset = assets.find(
-              // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-comparison
-              (asset: AssetEntity) => asset.assetType === spamAssetType,
-            );
-            expect(spamAsset).toBeUndefined();
-          },
-        );
-      });
-    });
-
-    describe('partial failure handling', () => {
-      it('uses fallback when account info fails even if resources succeed (inactive account)', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-            mockPriceApiClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockRejectedValue(
-              new TrongridAccountNotFoundError(),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({
-              ...emptyAccountResources,
-              freeNetLimit: 600,
-              NetLimit: 0,
-              EnergyLimit: 0,
-            });
-
-            const trc20Balances = [
-              { TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t: '100000' },
-            ];
-            mockTrongridApiClient.getTrc20BalancesByAddress.mockResolvedValue(
-              trc20Balances,
-            );
-
-            const trc20AssetId = `${String(Network.Mainnet)}/trc20:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`;
-            mockPriceApiClient.getMultipleSpotPrices.mockResolvedValue(
-              createSpotPrices({
-                [trc20AssetId]: { id: trc20AssetId, price: 1.0 },
-              }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              mockTrongridApiClient.getTrc20BalancesByAddress,
-            ).toHaveBeenCalledWith(Network.Mainnet, mockAccount.address);
-
-            const trxAsset = assets.find(
-              (asset: AssetEntity) =>
-                asset.assetType === KnownCaip19Id.TrxMainnet,
-            );
-            expect(trxAsset).toBeDefined();
-            expect(trxAsset?.rawAmount).toBe('0');
-
-            const trc20Asset = assets.find(
-              // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-comparison
-              (asset: AssetEntity) => asset.assetType === trc20AssetId,
-            );
-            expect(trc20Asset).toBeDefined();
-            expect(trc20Asset?.rawAmount).toBe('100000');
-          },
-        );
-      });
-
-      it('continues with zero resources when only resources request fails', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                balance: 1000000,
-                trc20: [],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockRejectedValue(
-              new Error('Resources endpoint unavailable'),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const trxAsset = assets.find(
-              (asset: AssetEntity) =>
-                asset.assetType === KnownCaip19Id.TrxMainnet,
-            );
-            expect(trxAsset).toBeDefined();
-            expect(trxAsset?.rawAmount).toBe('1000000');
-
-            const bandwidthAsset = assets.find(
-              (asset: AssetEntity) =>
-                asset.assetType === KnownCaip19Id.BandwidthMainnet,
-            );
-            expect(bandwidthAsset).toBeDefined();
-            expect(bandwidthAsset?.rawAmount).toBe('0');
-          },
-        );
-      });
-
-      it('tracks spot price errors', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockSnapClient,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-            mockPriceApiClient,
-          }) => {
-            const error = new Error('Spot price endpoint unavailable');
-
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                balance: 1000000,
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              emptyAccountResources,
-            );
-            mockPriceApiClient.getMultipleSpotPrices.mockRejectedValue(error);
-
-            await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(mockSnapClient.trackError).toHaveBeenCalledWith(error);
-          },
-        );
-      });
-    });
-
-    describe('bandwidth', () => {
-      it('returns 0 when account has no resources', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.BandwidthMainnet)?.rawAmount,
-            ).toBe('0');
-          },
-        );
-      });
-
-      it('returns remaining free bandwidth when no staking', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({ freeNetUsed: 200 }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.BandwidthMainnet)?.rawAmount,
-            ).toBe('400');
-          },
-        );
-      });
-
-      it('returns combined remaining free + staked bandwidth', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({ freeNetUsed: 326, NetLimit: 16 }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.BandwidthMainnet)?.rawAmount,
-            ).toBe('290');
-          },
-        );
-      });
-
-      it('clamps to 0 when used exceeds maximum', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({
-                freeNetUsed: 600,
-                NetUsed: 50,
-                NetLimit: 16,
-              }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.BandwidthMainnet)?.rawAmount,
-            ).toBe('0');
-          },
-        );
-      });
-    });
-
-    describe('maximum bandwidth', () => {
-      it('returns 0 when account has no resources', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.MaximumBandwidthMainnet)
-                ?.rawAmount,
-            ).toBe('0');
-          },
-        );
-      });
-
-      it('returns only free bandwidth limit when no staking', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({}),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.MaximumBandwidthMainnet)
-                ?.rawAmount,
-            ).toBe('600');
-          },
-        );
-      });
-
-      it('returns free + staked bandwidth limit', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({ NetLimit: 48 }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.MaximumBandwidthMainnet)
-                ?.rawAmount,
-            ).toBe('648');
-          },
-        );
-      });
-    });
-
-    /* eslint-disable @typescript-eslint/naming-convention */
-    describe('TRX ready for withdrawal', () => {
-      it('returns zero balance when account has no unfrozenV2 data', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const readyForWithdrawalAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxReadyForWithdrawalMainnet,
-            );
-            expect(readyForWithdrawalAsset).toBeDefined();
-            expect(readyForWithdrawalAsset?.rawAmount).toBe('0');
-          },
-        );
-      });
-
-      it('returns ready for withdrawal amount when unfrozenV2 has expired entries', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const pastTime = Date.now() - 1000;
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [
-                  { unfreeze_amount: 1000000, unfreeze_expire_time: pastTime },
-                ],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const readyForWithdrawalAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxReadyForWithdrawalMainnet,
-            );
-            expect(readyForWithdrawalAsset).toBeDefined();
-            expect(readyForWithdrawalAsset?.rawAmount).toBe('1000000');
-          },
-        );
-      });
-
-      it('returns zero balance when unfrozenV2 has not expired', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const futureTime = Date.now() + 1000000;
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [
-                  {
-                    unfreeze_amount: 1000000,
-                    unfreeze_expire_time: futureTime,
-                  },
-                ],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const readyForWithdrawalAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxReadyForWithdrawalMainnet,
-            );
-            expect(readyForWithdrawalAsset).toBeDefined();
-            expect(readyForWithdrawalAsset?.rawAmount).toBe('0');
-          },
-        );
-      });
-
-      it('sums multiple expired unfrozen entries', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const pastTime1 = Date.now() - 1000;
-            const pastTime2 = Date.now() - 2000;
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [
-                  { unfreeze_amount: 1000000, unfreeze_expire_time: pastTime1 },
-                  { unfreeze_amount: 2000000, unfreeze_expire_time: pastTime2 },
-                ],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const readyForWithdrawalAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxReadyForWithdrawalMainnet,
-            );
-            expect(readyForWithdrawalAsset).toBeDefined();
-            expect(readyForWithdrawalAsset?.rawAmount).toBe('3000000');
-          },
-        );
-      });
-
-      it('only includes expired entries when mixed with non-expired', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const pastTime = Date.now() - 1000;
-            const futureTime = Date.now() + 1000000;
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [
-                  { unfreeze_amount: 1000000, unfreeze_expire_time: pastTime },
-                  {
-                    unfreeze_amount: 5000000,
-                    unfreeze_expire_time: futureTime,
-                  },
-                ],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const readyForWithdrawalAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxReadyForWithdrawalMainnet,
-            );
-            expect(readyForWithdrawalAsset).toBeDefined();
-            expect(readyForWithdrawalAsset?.rawAmount).toBe('1000000');
-          },
-        );
-      });
-    });
-    /* eslint-enable @typescript-eslint/naming-convention */
-
-    /* eslint-disable @typescript-eslint/naming-convention */
-    describe('TRX in lock period', () => {
-      it('returns zero balance when account has no unfrozenV2 data', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const inLockPeriodAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxInLockPeriodMainnet,
-            );
-            expect(inLockPeriodAsset).toBeDefined();
-            expect(inLockPeriodAsset?.rawAmount).toBe('0');
-          },
-        );
-      });
-
-      it('returns in lock period amount when unfrozenV2 has future entries', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const futureTime = Date.now() + 1000000;
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [
-                  {
-                    unfreeze_amount: 1000000,
-                    unfreeze_expire_time: futureTime,
-                  },
-                ],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const inLockPeriodAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxInLockPeriodMainnet,
-            );
-            expect(inLockPeriodAsset).toBeDefined();
-            expect(inLockPeriodAsset?.rawAmount).toBe('1000000');
-          },
-        );
-      });
-
-      it('returns zero balance when unfrozenV2 has already expired', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const pastTime = Date.now() - 1000;
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [
-                  {
-                    unfreeze_amount: 1000000,
-                    unfreeze_expire_time: pastTime,
-                  },
-                ],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const inLockPeriodAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxInLockPeriodMainnet,
-            );
-            expect(inLockPeriodAsset).toBeDefined();
-            expect(inLockPeriodAsset?.rawAmount).toBe('0');
-          },
-        );
-      });
-
-      it('sums multiple non-expired unfrozen entries', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const futureTime1 = Date.now() + 1000000;
-            const futureTime2 = Date.now() + 2000000;
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [
-                  {
-                    unfreeze_amount: 1000000,
-                    unfreeze_expire_time: futureTime1,
-                  },
-                  {
-                    unfreeze_amount: 2000000,
-                    unfreeze_expire_time: futureTime2,
-                  },
-                ],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const inLockPeriodAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxInLockPeriodMainnet,
-            );
-            expect(inLockPeriodAsset).toBeDefined();
-            expect(inLockPeriodAsset?.rawAmount).toBe('3000000');
-          },
-        );
-      });
-
-      it('only includes non-expired entries when mixed with expired', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            const pastTime = Date.now() - 1000;
-            const futureTime = Date.now() + 1000000;
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              createMockTronAccount({
-                address: mockAccount.address,
-                unfrozenV2: [
-                  { unfreeze_amount: 1000000, unfreeze_expire_time: pastTime },
-                  {
-                    unfreeze_amount: 5000000,
-                    unfreeze_expire_time: futureTime,
-                  },
-                ],
-              }),
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const inLockPeriodAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxInLockPeriodMainnet,
-            );
-            expect(inLockPeriodAsset).toBeDefined();
-            expect(inLockPeriodAsset?.rawAmount).toBe('5000000');
-          },
-        );
-      });
-
-      it('returns zero balance for inactive accounts', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockRejectedValue(
-              new Error('account not found'),
-            );
-            mockTrongridApiClient.getTrc20BalancesByAddress.mockResolvedValue(
-              [],
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const inLockPeriodAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxInLockPeriodMainnet,
-            );
-            expect(inLockPeriodAsset).toBeDefined();
-            expect(inLockPeriodAsset?.rawAmount).toBe('0');
-          },
-        );
-      });
-    });
-    /* eslint-enable @typescript-eslint/naming-convention */
-
-    describe('energy', () => {
-      it('returns 0 when account has no resources', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.EnergyMainnet)?.rawAmount,
-            ).toBe('0');
-          },
-        );
-      });
-
-      it('returns full energy when none consumed', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({ EnergyLimit: 329 }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.EnergyMainnet)?.rawAmount,
-            ).toBe('329');
-          },
-        );
-      });
-
-      it('returns remaining energy after partial consumption', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({ EnergyLimit: 5000, EnergyUsed: 4383 }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.EnergyMainnet)?.rawAmount,
-            ).toBe('617');
-          },
-        );
-      });
-
-      it('clamps to 0 when EnergyUsed exceeds EnergyLimit from leasing', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({ EnergyLimit: 46, EnergyUsed: 6511 }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.EnergyMainnet)?.rawAmount,
-            ).toBe('0');
-          },
-        );
-      });
-    });
-
-    describe('maximum energy', () => {
-      it('returns 0 when account has no resources', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.MaximumEnergyMainnet)?.rawAmount,
-            ).toBe('0');
-          },
-        );
-      });
-
-      it('returns EnergyLimit from staking', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue(
-              getMockAccountResources({ EnergyLimit: 329 }),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.MaximumEnergyMainnet)?.rawAmount,
-            ).toBe('329');
-          },
-        );
-      });
-    });
-
-    describe('staking rewards', () => {
-      it('returns 0 when account has no staking rewards', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-            mockTronHttpClient.getReward.mockResolvedValue(0);
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.TrxStakingRewardsMainnet)
-                ?.rawAmount,
-            ).toBe('0');
-          },
-        );
-      });
-
-      it('returns staking rewards when account has unclaimed rewards', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-            mockTronHttpClient.getReward.mockResolvedValue(5000000);
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            const stakingRewardsAsset = findAsset(
-              assets,
-              KnownCaip19Id.TrxStakingRewardsMainnet,
-            );
-            expect(stakingRewardsAsset?.rawAmount).toBe('5000000');
-            expect(stakingRewardsAsset?.uiAmount).toBe('5');
-            expect(stakingRewardsAsset?.symbol).toBe('trx-staking-rewards');
-          },
-        );
-      });
-
-      it('gracefully handles staking rewards API failure', async () => {
-        await withAssetsService(
-          async ({
-            assetsService,
-            mockTrongridApiClient,
-            mockTronHttpClient,
-          }) => {
-            mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-              minimalTronAccount,
-            );
-            mockTronHttpClient.getAccountResources.mockResolvedValue({});
-            mockTronHttpClient.getReward.mockRejectedValue(
-              new Error('API Error'),
-            );
-
-            const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-              Network.Mainnet,
-              mockAccount,
-            );
-
-            expect(
-              findAsset(assets, KnownCaip19Id.TrxStakingRewardsMainnet)
-                ?.rawAmount,
-            ).toBe('0');
-          },
-        );
-      });
-    });
-
-    it('fetches only special assets at the controller-only stage', async () => {
-      await withAssetsService(
-        async ({
-          assetsService,
-          mockResolveStage,
-          mockTrongridApiClient,
-          mockTronHttpClient,
-          mockPriceApiClient,
-          mockTokenApiClient,
-        }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerOnly,
-          );
-          mockTrongridApiClient.getAccountInfoByAddress.mockResolvedValue(
-            createMockTronAccount({
-              address: mockAccount.address,
-              balance: 1_000_000,
-              trc20: [{ TToken: '100' }],
-            }),
-          );
-          mockTronHttpClient.getAccountResources.mockResolvedValue(
-            getMockAccountResources({
-              freeNetLimit: 1000,
-              EnergyLimit: 2000,
-            }),
-          );
-          mockTronHttpClient.getReward.mockResolvedValue(300);
-
-          const assets = await assetsService.fetchAssetsAndBalancesForAccount(
-            Network.Mainnet,
-            mockAccount,
-          );
-
-          expect(assets).toHaveLength(9);
-          expect(
-            assets.every((asset: AssetEntity) =>
-              SPECIAL_ASSETS.includes(asset.assetType),
-            ),
-          ).toBe(true);
-          expect(
-            mockTrongridApiClient.getTrc20BalancesByAddress,
-          ).not.toHaveBeenCalled();
-          expect(mockTokenApiClient.getTokensMetadata).not.toHaveBeenCalled();
-          expect(
-            mockPriceApiClient.getMultipleSpotPrices,
-          ).not.toHaveBeenCalled();
-        },
-      );
     });
   });
 
@@ -1635,6 +278,30 @@ describe('AssetsService', () => {
           );
 
           expect(mockSnapClient.trackError).toHaveBeenCalledWith(error);
+        },
+      );
+    });
+  });
+
+  describe('getAssetsMetadata', () => {
+    it('delegates metadata reads to the Snap adapter', async () => {
+      await withAssetsService(
+        async ({ assetsService, mockGetAssetsMetadata }) => {
+          const metadata = {
+            [KnownCaip19Id.TrxMainnet]: {
+              symbol: 'TRX',
+              name: 'Tron',
+              decimals: 6,
+            },
+          };
+          mockGetAssetsMetadata.mockResolvedValue(metadata);
+
+          expect(
+            await assetsService.getAssetsMetadata([KnownCaip19Id.TrxMainnet]),
+          ).toStrictEqual(metadata);
+          expect(mockGetAssetsMetadata).toHaveBeenCalledWith([
+            KnownCaip19Id.TrxMainnet,
+          ]);
         },
       );
     });
@@ -1673,7 +340,10 @@ describe('AssetsService', () => {
             snapAsset,
           );
 
-          const asset = await assetsService.getAsset(accountId, assetId);
+          const asset = await assetsService.getAccountAssetByID(
+            accountId,
+            assetId,
+          );
 
           expect(asset).toStrictEqual(snapAsset);
           expect(mockCoreMessenger.call).not.toHaveBeenCalled();
@@ -1697,7 +367,10 @@ describe('AssetsService', () => {
             snapAsset,
           );
 
-          const asset = await assetsService.getAsset(accountId, assetId);
+          const asset = await assetsService.getAccountAssetByID(
+            accountId,
+            assetId,
+          );
 
           expect(mockCoreMessenger.call).toHaveBeenCalledWith(
             'AssetsController:getAsset',
@@ -1736,7 +409,10 @@ describe('AssetsService', () => {
             snapAsset,
           );
 
-          const asset = await assetsService.getAsset(accountId, assetId);
+          const asset = await assetsService.getAccountAssetByID(
+            accountId,
+            assetId,
+          );
 
           expect(asset).toStrictEqual(controllerAsset);
           expect(
@@ -1755,7 +431,7 @@ describe('AssetsService', () => {
           mockCoreMessenger.call.mockResolvedValue(undefined);
 
           await expect(
-            assetsService.getAsset(accountId, assetId),
+            assetsService.getAccountAssetByID(accountId, assetId),
           ).rejects.toThrow(`Asset not found in controller: ${assetId}`);
           expect(mockLogger.error).toHaveBeenCalledWith(
             expect.anything(),
@@ -1781,7 +457,7 @@ describe('AssetsService', () => {
           );
 
           expect(
-            await assetsService.getAsset(accountId, assetId),
+            await assetsService.getAccountAssetByID(accountId, assetId),
           ).toStrictEqual(controllerAsset);
         },
       );
@@ -1806,7 +482,10 @@ describe('AssetsService', () => {
             }),
           );
 
-          const asset = await assetsService.getAsset(accountId, assetId);
+          const asset = await assetsService.getAccountAssetByID(
+            accountId,
+            assetId,
+          );
 
           expect(asset).toStrictEqual(controllerAsset);
           expect(
@@ -1816,7 +495,7 @@ describe('AssetsService', () => {
       );
     });
 
-    it('always reads special assets from Snap state', async () => {
+    it('always reads Snap-owned assets from Snap state', async () => {
       await withAssetsService(
         async ({
           assetsService,
@@ -1837,7 +516,7 @@ describe('AssetsService', () => {
           );
 
           expect(
-            await assetsService.getAsset(
+            await assetsService.getAccountAssetByID(
               accountId,
               KnownCaip19Id.EnergyMainnet,
             ),
@@ -1848,7 +527,7 @@ describe('AssetsService', () => {
       );
     });
 
-    it('returns assets in order from getAssets', async () => {
+    it('returns assets in order from getAccountAssetsByIDs', async () => {
       await withAssetsService(
         async ({ assetsService, mockAssetsRepository }) => {
           const bandwidthId = KnownCaip19Id.BandwidthMainnet;
@@ -1858,13 +537,18 @@ describe('AssetsService', () => {
             assetType: bandwidthId,
             symbol: 'BANDWIDTH',
           };
+          const assetsById: Record<string, AssetEntity | null> = {
+            [assetId]: snapAsset,
+            [bandwidthId]: bandwidthAsset,
+            [energyId]: null,
+          };
 
-          mockAssetsRepository.getByAccountIdAndAssetType
-            .mockResolvedValueOnce(bandwidthAsset)
-            .mockResolvedValueOnce(null)
-            .mockResolvedValueOnce(snapAsset);
+          mockAssetsRepository.getByAccountIdAndAssetType.mockImplementation(
+            async (_accountId, requestedAssetId) =>
+              assetsById[requestedAssetId] as AssetEntity | null,
+          );
 
-          const assets = await assetsService.getAssets(accountId, [
+          const assets = await assetsService.getAccountAssetsByIDs(accountId, [
             assetId,
             bandwidthId,
             energyId,
@@ -1879,8 +563,8 @@ describe('AssetsService', () => {
     });
   });
 
-  describe('getKeyringAssetsByAccountId', () => {
-    it('returns only special assets after migration starts', async () => {
+  describe('getAccountAssets', () => {
+    it('returns only Snap-owned assets after migration starts', async () => {
       await withAssetsService(
         async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
           const regularAsset: AssetEntity = {
@@ -1906,9 +590,16 @@ describe('AssetsService', () => {
             specialAsset,
           ]);
 
+          const result = await assetsService.getAccountAssets(mockAccount.id);
+
+          expect(result).toContainEqual(specialAsset);
+          expect(result).not.toContainEqual(regularAsset);
           expect(
-            await assetsService.getKeyringAssetsByAccountId(mockAccount.id),
-          ).toStrictEqual([specialAsset]);
+            result.every((asset: AssetEntity) =>
+              SNAP_OWNED_ASSETS.includes(asset.assetType),
+            ),
+          ).toBe(true);
+          expect(result).toHaveLength(SNAP_OWNED_ASSETS.length);
         },
       );
     });
@@ -1931,18 +622,26 @@ describe('AssetsService', () => {
           mockResolveStage.mockResolvedValue(MigrationStage.Off);
           mockAssetsRepository.getByAccountId.mockResolvedValue(assets);
 
+          const result = await assetsService.getAccountAssets(mockAccount.id);
+
+          expect(result).toContainEqual(assets[0]);
           expect(
-            await assetsService.getKeyringAssetsByAccountId(mockAccount.id),
-          ).toStrictEqual(assets);
+            result.map((asset: AssetEntity) => asset.assetType),
+          ).toStrictEqual(expect.arrayContaining(ESSENTIAL_ASSETS));
         },
       );
     });
   });
 
-  describe('saveMany', () => {
+  describe('synchronizeAccounts', () => {
     it('does not persist or emit events at controller-only stage', async () => {
       await withAssetsService(
-        async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockFetchAccountAssets,
+          mockResolveStage,
+        }) => {
           mockResolveStage.mockResolvedValue(
             MigrationStage.ReadAssetsControllerOnly,
           );
@@ -1959,17 +658,27 @@ describe('AssetsService', () => {
             },
           ];
 
-          await assetsService.saveMany(assets);
+          await synchronizeAssets(assetsService, assets);
 
+          expect(mockFetchAccountAssets).toHaveBeenCalledWith(
+            Network.Mainnet,
+            mockAccount,
+            'snap-owned',
+          );
           expect(mockAssetsRepository.saveMany).not.toHaveBeenCalled();
           expect(emitSnapKeyringEvent).not.toHaveBeenCalled();
         },
       );
     });
 
-    it('persists all assets but emits only special assets at an active stage', async () => {
+    it('persists all assets but emits only Snap-owned assets at an active stage', async () => {
       await withAssetsService(
-        async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockFetchAccountAssets,
+          mockResolveStage,
+        }) => {
           mockResolveStage.mockResolvedValue(
             MigrationStage.ReadAssetsControllerWithFallback,
           );
@@ -1992,8 +701,13 @@ describe('AssetsService', () => {
             uiAmount: '500',
           };
 
-          await assetsService.saveMany([regularAsset, specialAsset]);
+          await synchronizeAssets(assetsService, [regularAsset, specialAsset]);
 
+          expect(mockFetchAccountAssets).toHaveBeenCalledWith(
+            Network.Mainnet,
+            mockAccount,
+            'all',
+          );
           expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith([
             regularAsset,
             specialAsset,
@@ -2017,7 +731,70 @@ describe('AssetsService', () => {
       );
     });
 
-    it('does not zero persisted regular assets during a special-only refresh', async () => {
+    it('reconciles disappeared assets from a successful empty snapshot', async () => {
+      await withAssetsService(
+        async ({ assetsService, mockAssetsRepository, mockState }) => {
+          const assetType =
+            `${Network.Mainnet}/trc20:TDisappeared` as TokenCaipAssetType;
+          const savedAsset: AssetEntity = {
+            assetType,
+            keyringAccountId: mockAccount.id,
+            network: Network.Mainnet,
+            symbol: 'GONE',
+            decimals: 6,
+            rawAmount: '1000000',
+            uiAmount: '1',
+            iconUrl: '',
+          };
+          mockState.getKey.mockResolvedValue({
+            [mockAccount.id]: [savedAsset],
+          });
+
+          await synchronizeAssets(assetsService, []);
+
+          expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith([
+            {
+              ...savedAsset,
+              rawAmount: '0',
+              uiAmount: '0',
+            },
+          ]);
+          expect(emitSnapKeyringEvent).toHaveBeenCalledWith(
+            expect.anything(),
+            KeyringEvent.AccountAssetListUpdated,
+            {
+              assets: {
+                [mockAccount.id]: {
+                  added: [],
+                  removed: [assetType],
+                },
+              },
+            },
+          );
+        },
+      );
+    });
+
+    it('does not reconcile assets when fetching the snapshot fails', async () => {
+      await withAssetsService(
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockFetchAccountAssets,
+        }) => {
+          mockFetchAccountAssets.mockRejectedValueOnce(
+            new Error('Upstream unavailable'),
+          );
+
+          await assetsService.synchronizeAccounts([mockAccount]);
+
+          expect(mockAssetsRepository.saveMany).not.toHaveBeenCalled();
+          expect(emitSnapKeyringEvent).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    it('does not zero persisted regular assets during a Snap-owned-only refresh', async () => {
       await withAssetsService(
         async ({
           assetsService,
@@ -2050,7 +827,7 @@ describe('AssetsService', () => {
             [mockAccount.id]: [regularAsset],
           });
 
-          await assetsService.saveMany([specialAsset]);
+          await synchronizeAssets(assetsService, [specialAsset]);
 
           expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith([
             specialAsset,
@@ -2097,7 +874,7 @@ describe('AssetsService', () => {
 
           mockState.getKey.mockResolvedValue(assets);
 
-          await assetsService.saveMany(assets);
+          await synchronizeAssets(assetsService, assets);
 
           expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(assets);
           expect(emitSnapKeyringEvent).toHaveBeenCalledWith(
@@ -2121,51 +898,53 @@ describe('AssetsService', () => {
     });
 
     it('correctly updates non-essential assets with zero amounts', async () => {
-      await withAssetsService(async ({ assetsService, mockState }) => {
-        const trc20AssetId = `${Network.Mainnet}/trc20:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`;
-        const assets: AssetEntity[] = [
-          {
-            assetType: KnownCaip19Id.TrxMainnet,
-            keyringAccountId: mockAccount.id,
-            network: Network.Mainnet,
-            symbol: 'TRX',
-            decimals: 6,
-            rawAmount: '1000000',
-            uiAmount: '1',
-            iconUrl: '',
-          },
-          {
-            assetType: trc20AssetId,
-            keyringAccountId: mockAccount.id,
-            network: Network.Mainnet,
-            symbol: 'USDT',
-            decimals: 6,
-            rawAmount: '0',
-            uiAmount: '0',
-            iconUrl: '',
-          },
-        ];
+      await withAssetsService(
+        async ({ assetsService, mockState, mockAssetsRepository }) => {
+          const trc20AssetId = `${Network.Mainnet}/trc20:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t`;
+          const assets: AssetEntity[] = [
+            {
+              assetType: KnownCaip19Id.TrxMainnet,
+              keyringAccountId: mockAccount.id,
+              network: Network.Mainnet,
+              symbol: 'TRX',
+              decimals: 6,
+              rawAmount: '1000000',
+              uiAmount: '1',
+              iconUrl: '',
+            },
+            {
+              assetType: trc20AssetId,
+              keyringAccountId: mockAccount.id,
+              network: Network.Mainnet,
+              symbol: 'USDT',
+              decimals: 6,
+              rawAmount: '0',
+              uiAmount: '0',
+              iconUrl: '',
+            },
+          ];
 
-        mockState.getKey.mockResolvedValue({
-          [mockAccount.id]: assets,
-        });
+          mockState.getKey.mockResolvedValue({
+            [mockAccount.id]: assets,
+          });
 
-        await assetsService.saveMany(assets);
+          await synchronizeAssets(assetsService, assets);
 
-        expect(await assetsService.getAll()).toStrictEqual(assets);
-        expect(emitSnapKeyringEvent).toHaveBeenCalledWith(
-          expect.anything(),
-          KeyringEvent.AccountAssetListUpdated,
-          {
-            assets: {
-              [mockAccount.id]: {
-                added: [KnownCaip19Id.TrxMainnet],
-                removed: [trc20AssetId],
+          expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(assets);
+          expect(emitSnapKeyringEvent).toHaveBeenCalledWith(
+            expect.anything(),
+            KeyringEvent.AccountAssetListUpdated,
+            {
+              assets: {
+                [mockAccount.id]: {
+                  added: [KnownCaip19Id.TrxMainnet],
+                  removed: [trc20AssetId],
+                },
               },
             },
-          },
-        );
-      });
+          );
+        },
+      );
     });
 
     it('updates stale non-essential assets balance to 0 if missed from the latest snapshot', async () => {
@@ -2226,7 +1005,7 @@ describe('AssetsService', () => {
           // If an asset is missing from the received list
           // - emits the event 'notify:accountAssetListUpdated' with the asset in the 'removed' property
           // - emits the event 'notify:accountBalancesUpdated' with the balance for the removed asset sets to 0
-          await assetsService.saveMany(updatedAssets);
+          await synchronizeAssets(assetsService, updatedAssets);
 
           expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
             finalSavedAssets,
@@ -2304,7 +1083,7 @@ describe('AssetsService', () => {
 
           mockState.getKey.mockResolvedValue(assets);
 
-          await assetsService.saveMany(assets);
+          await synchronizeAssets(assetsService, assets);
 
           expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(assets);
           expect(emitSnapKeyringEvent).toHaveBeenCalledWith(
@@ -2365,7 +1144,7 @@ describe('AssetsService', () => {
 
           mockState.getKey.mockResolvedValue(assets);
 
-          await assetsService.saveMany(assets);
+          await synchronizeAssets(assetsService, assets);
 
           expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(assets);
           expect(emitSnapKeyringEvent).toHaveBeenCalledWith(
@@ -2416,7 +1195,7 @@ describe('AssetsService', () => {
 
           mockState.getKey.mockResolvedValue(assets);
 
-          await assetsService.saveMany(assets);
+          await synchronizeAssets(assetsService, assets);
 
           expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(assets);
           expect(emitSnapKeyringEvent).toHaveBeenCalledWith(
@@ -2492,7 +1271,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -2569,7 +1348,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -2648,7 +1427,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -2767,7 +1546,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -2846,7 +1625,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -2925,7 +1704,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -3021,7 +1800,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -3119,7 +1898,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -3196,7 +1975,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -3273,7 +2052,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,
@@ -3370,7 +2149,7 @@ describe('AssetsService', () => {
               [mockAccount.id]: savedAssets,
             });
 
-            await assetsService.saveMany(updatedAssets);
+            await synchronizeAssets(assetsService, updatedAssets);
 
             expect(mockAssetsRepository.saveMany).toHaveBeenCalledWith(
               updatedAssets,

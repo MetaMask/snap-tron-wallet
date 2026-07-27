@@ -95,7 +95,7 @@ export async function render(
   // Parallelize: Get preferences + Fetch account assets
   const [preferences, accountAssets] = await Promise.all([
     snapClient.getPreferences().catch(() => DEFAULT_CONTEXT.preferences),
-    assetsService.getAssets(account.id, [
+    assetsService.getAccountAssetsByIDs(account.id, [
       Networks[networkScope].nativeToken.id,
       Networks[networkScope].bandwidth.id,
       Networks[networkScope].energy.id,

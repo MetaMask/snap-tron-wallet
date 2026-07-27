@@ -237,10 +237,11 @@ export class ConfirmationHandler {
       account.address,
     );
 
-    const [bandwidthAsset, energyAsset] = await this.#assetsService.getAssets(
-      account.id,
-      [Networks[scope].bandwidth.id, Networks[scope].energy.id],
-    );
+    const [bandwidthAsset, energyAsset] =
+      await this.#assetsService.getAccountAssetsByIDs(account.id, [
+        Networks[scope].bandwidth.id,
+        Networks[scope].energy.id,
+      ]);
 
     const availableEnergy = energyAsset
       ? new BigNumber(energyAsset.rawAmount)

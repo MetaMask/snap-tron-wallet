@@ -1,7 +1,33 @@
 import { CaipAssetTypeStruct, type TrxScope } from '@metamask/keyring-api';
 import { pattern } from '@metamask/superstruct';
 
+import type { AccountResources } from '../../clients/tron-http';
+import type { Trc20Balance, TronAccount } from '../../clients/trongrid/types';
 import { type Network } from '../../constants';
+
+/**
+ * Normalized account data structure that provides a consistent shape for both
+ * active and inactive accounts. This allows extraction functions to work
+ * without needing to know the account's activation state.
+ */
+export type NormalizedAccountData = {
+  /** Native TRX balance in sun (0 for inactive accounts). */
+  nativeBalance: number;
+  /** TRC10 token balances as `{ key: tokenId, value: balance }[]` (empty for inactive accounts). */
+  trc10Balances: TronAccount['assetV2'];
+  /** TRC20 token balances from either account info or fallback endpoint. */
+  trc20Balances: Trc20Balance[];
+  /** Staking data including frozen balances and delegated resources. */
+  stakedData: {
+    frozenV2: TronAccount['frozenV2'];
+    unfrozenV2: TronAccount['unfrozenV2'];
+    accountResource: TronAccount['account_resource'] | undefined;
+  };
+  /** Account resources (energy, bandwidth). Empty object for inactive accounts. */
+  resources: AccountResources | Record<string, never>;
+  /** Unclaimed staking rewards in sun (0 if no rewards). */
+  stakingRewards: number;
+};
 
 export type NativeCaipAssetType = `${Network}/slip44:195`;
 export type StakedCaipAssetType =

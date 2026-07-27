@@ -106,7 +106,7 @@ type WithConfirmationHandlerCallback<ReturnValue> = (payload: {
       };
     };
   };
-  mockAssetsService: jest.Mocked<Pick<AssetsService, 'getAssets'>>;
+  mockAssetsService: jest.Mocked<Pick<AssetsService, 'getAccountAssetsByIDs'>>;
   mockFeeCalculatorService: jest.Mocked<
     Pick<FeeCalculatorService, 'computeFee'>
   >;
@@ -141,8 +141,10 @@ async function withConfirmationHandler<ReturnValue>(
       createClient: jest.fn().mockReturnValue(mockTronWeb),
     };
 
-  const mockAssetsService: jest.Mocked<Pick<AssetsService, 'getAssets'>> = {
-    getAssets: jest.fn().mockResolvedValue([null, null]),
+  const mockAssetsService: jest.Mocked<
+    Pick<AssetsService, 'getAccountAssetsByIDs'>
+  > = {
+    getAccountAssetsByIDs: jest.fn().mockResolvedValue([null, null]),
   };
 
   const mockFeeCalculatorService: jest.Mocked<
@@ -258,7 +260,7 @@ describe('ConfirmationHandler', () => {
           scope: Network.Mainnet,
         });
 
-        expect(mockAssetsService.getAssets).toHaveBeenCalledWith(
+        expect(mockAssetsService.getAccountAssetsByIDs).toHaveBeenCalledWith(
           TEST_ACCOUNT_ID,
           [
             Networks[Network.Mainnet].bandwidth.id,
@@ -271,7 +273,10 @@ describe('ConfirmationHandler', () => {
     it('uses ZERO when bandwidth and energy assets are null', async () => {
       await withConfirmationHandler(
         async ({ handler, mockAssetsService, mockFeeCalculatorService }) => {
-          mockAssetsService.getAssets.mockResolvedValue([null, null]);
+          mockAssetsService.getAccountAssetsByIDs.mockResolvedValue([
+            null,
+            null,
+          ]);
 
           await handler.confirmClaimUnstakedTrx({
             account: mockAccount,
@@ -312,7 +317,7 @@ describe('ConfirmationHandler', () => {
             uiAmount: '3000',
             iconUrl: '',
           };
-          mockAssetsService.getAssets.mockResolvedValue([
+          mockAssetsService.getAccountAssetsByIDs.mockResolvedValue([
             bandwidthAsset,
             energyAsset,
           ]);

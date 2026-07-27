@@ -87,7 +87,7 @@ export type NextMaintenanceTime = {
  */
 export type ChainParameter = {
   key: string;
-  value?: number;
+  value?: number | undefined;
 };
 
 /**

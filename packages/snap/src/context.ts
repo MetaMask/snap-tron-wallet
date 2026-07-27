@@ -19,6 +19,8 @@ import { AccountsRepository } from './services/accounts/AccountsRepository';
 import { AccountsService } from './services/accounts/AccountsService';
 import { AssetsRepository } from './services/assets/AssetsRepository';
 import { AssetsService } from './services/assets/AssetsService';
+import { CoreAssetsAdapter } from './services/assets/CoreAssetsAdapter';
+import { SnapAssetsAdapter } from './services/assets/SnapAssetsAdapter';
 import { ConfigProvider } from './services/config';
 import { ConfirmationHandler } from './services/confirmation/ConfirmationHandler';
 import { createStageResolver } from './services/migration/stage';
@@ -64,6 +66,7 @@ export const resolveMigrationStage = createStageResolver(coreMessenger);
 // Repositories - depend on State
 const accountsRepository = new AccountsRepository(state);
 const assetsRepository = new AssetsRepository(state);
+const coreAssetsAdapter = new CoreAssetsAdapter(coreMessenger);
 const transactionsRepository = new TransactionsRepository(state);
 
 // Clients
@@ -87,6 +90,15 @@ const priceApiClient = new PriceApiClient(configProvider, priceCache);
 
 // Token API client
 const tokenApiClient = new TokenApiClient(configProvider);
+const snapAssetsAdapter = new SnapAssetsAdapter({
+  assetsRepository,
+  logger,
+  trongridApiClient,
+  tronHttpClient,
+  priceApiClient,
+  tokenApiClient,
+  snapClient,
+});
 
 // Security Alerts API client
 const securityAlertsApiClient = new SecurityAlertsApiClient(
@@ -97,14 +109,10 @@ const securityAlertsApiClient = new SecurityAlertsApiClient(
 // Business Services - depend on Repositories, State and other Services
 const assetsService = new AssetsService({
   logger,
-  state,
-  assetsRepository,
-  trongridApiClient,
-  tronHttpClient,
+  snapAssetsAdapter,
+  coreAssetsAdapter,
   priceApiClient,
-  tokenApiClient,
   snapClient,
-  coreMessenger,
   resolveStage: resolveMigrationStage,
 });
 
