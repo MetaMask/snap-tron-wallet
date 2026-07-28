@@ -90,15 +90,13 @@ export async function render(
 
   const { assetsService, feeCalculatorService, priceApiClient } = snapContext;
 
-  const networkScope = scope as Network;
-
   // Parallelize: Get preferences + Fetch account assets
   const [preferences, accountAssets] = await Promise.all([
     snapClient.getPreferences().catch(() => DEFAULT_CONTEXT.preferences),
-    assetsService.getAccountAssetsByIDs(account.id, [
-      Networks[networkScope].nativeToken.id,
-      Networks[networkScope].bandwidth.id,
-      Networks[networkScope].energy.id,
+    assetsService.getAssetsByAccountId(account.id, [
+      Networks[scope as Network].nativeToken.id,
+      Networks[scope as Network].bandwidth.id,
+      Networks[scope as Network].energy.id,
     ]),
   ]);
 

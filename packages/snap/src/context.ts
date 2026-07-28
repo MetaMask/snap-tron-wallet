@@ -23,7 +23,6 @@ import { CoreAssetsAdapter } from './services/assets/CoreAssetsAdapter';
 import { SnapAssetsAdapter } from './services/assets/SnapAssetsAdapter';
 import { ConfigProvider } from './services/config';
 import { ConfirmationHandler } from './services/confirmation/ConfirmationHandler';
-import { createStageResolver } from './services/migration/stage';
 import { FeeCalculatorService } from './services/send/FeeCalculatorService';
 import { SendService } from './services/send/SendService';
 import { StakingService } from './services/staking/StakingService';
@@ -46,6 +45,8 @@ import logger, { noOpLogger } from './utils/logger';
  * 3. Business services (AssetsService, TransactionsService, AccountsService)
  * 4. Handlers (AssetsHandler, CronHandler, KeyringHandler, RpcHandler, UserInputHandler)
  */
+const snapClient = new SnapClient({ logger });
+const coreMessenger = getMessenger<CoreMessenger>();
 export const configProvider = new ConfigProvider();
 
 const state = new State({
@@ -58,10 +59,6 @@ const state = new State({
     mapInterfaceNameToId: {},
   },
 });
-
-const snapClient = new SnapClient({ logger });
-const coreMessenger = getMessenger<CoreMessenger>();
-export const resolveMigrationStage = createStageResolver(coreMessenger);
 
 // Repositories - depend on State
 const accountsRepository = new AccountsRepository(state);
@@ -113,7 +110,7 @@ const assetsService = new AssetsService({
   coreAssetsAdapter,
   priceApiClient,
   snapClient,
-  resolveStage: resolveMigrationStage,
+  coreMessenger,
 });
 
 const transactionsService = new TransactionsService({

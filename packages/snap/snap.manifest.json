@@ -7,7 +7,7 @@
     "url": "https://github.com/MetaMask/snap-tron-wallet.git"
   },
   "source": {
-    "shasum": "T1v4Y3egrxh0gQnxYvemQWmQegrjl0FZTwy9OVsUS+Y=",
+    "shasum": "vAYEC+2VRg2xbj3qAbuB8dUpK9NFxEt5e7iQ2nhTDfM=",
     "location": {
       "npm": {
         "filePath": "dist/bundle.js",
@@ -25,17 +25,7 @@
     "endowment:keyring": {
       "allowedOrigins": ["https://portfolio.metamask.io"]
     },
-    "snap_getBip32Entropy": [
-      {
-        "path": ["m", "44'", "195'"],
-        "curve": "secp256k1"
-      }
-    ],
     "endowment:network-access": {},
-    "snap_manageAccounts": {},
-    "snap_manageState": {},
-    "snap_dialog": {},
-    "snap_getPreferences": {},
     "endowment:cronjob": {
       "jobs": [
         {
@@ -48,7 +38,23 @@
     },
     "endowment:assets": {
       "scopes": ["tron:728126428"]
-    }
+    },
+    "endowment:messenger": {
+      "actions": [
+        "AssetsController:getAsset",
+        "RemoteFeatureFlagController:getState"
+      ]
+    },
+    "snap_dialog": {},
+    "snap_manageAccounts": {},
+    "snap_manageState": {},
+    "snap_getBip32Entropy": [
+      {
+        "path": ["m", "44'", "195'"],
+        "curve": "secp256k1"
+      }
+    ],
+    "snap_getPreferences": {}
   },
   "platformVersion": "11.2.0",
   "manifestVersion": "0.1"

@@ -1,3 +1,11 @@
+/* eslint-disable no-restricted-globals */
+import {
+  SNAPS_ASSETS_MIGRATION_FLAG_KEYS,
+  SnapsAssetsMigrationStage as MigrationStage,
+  getSnapsAssetsMigrationNamespace,
+  parseSnapsAssetsMigrationStage,
+} from '@metamask/assets-controller';
+import type { ChainId } from '@metamask/assets-controller';
 import {
   KeyringEvent,
   type AccountAssetListUpdatedEvent,
@@ -12,7 +20,7 @@ import type {
   HistoricalPriceIntervals,
 } from '@metamask/snaps-sdk';
 import { assert } from '@metamask/superstruct';
-import type { CaipAssetType } from '@metamask/utils';
+import type { CaipAssetType, Json } from '@metamask/utils';
 import { CaipAssetTypeStruct, parseCaipAssetType } from '@metamask/utils';
 import { BigNumber } from 'bignumber.js';
 import { pick } from 'lodash';
@@ -37,9 +45,44 @@ import {
 } from '../../constants';
 import { configProvider } from '../../context';
 import type { AssetEntity } from '../../entities/assets';
+import type { CoreMessengerCaller } from '../../types/core-messenger';
 import { createPrefixedLogger, type ILogger } from '../../utils/logger';
-import { MigrationStage, type StageResolver } from '../migration/stage';
 
+/**
+ * Re-export Core's migration stage enum as the Snap-facing name.
+ */
+export { MigrationStage };
+
+const ENV_TO_STAGE: Record<string, MigrationStage> = {
+  off: MigrationStage.Off,
+  '0': MigrationStage.Off,
+  'read-assets-controller-with-fallback':
+    MigrationStage.ReadAssetsControllerWithFallback,
+  '1': MigrationStage.ReadAssetsControllerWithFallback,
+  'read-assets-controller-without-fallback':
+    MigrationStage.ReadAssetsControllerWithoutFallback,
+  '2': MigrationStage.ReadAssetsControllerWithoutFallback,
+  'read-assets-controller-only': MigrationStage.ReadAssetsControllerOnly,
+  '3': MigrationStage.ReadAssetsControllerOnly,
+};
+
+/**
+ * Parses a raw migration-stage env string.
+ *
+ * @param rawStage - Raw env value, possibly undefined.
+ * @returns The configured stage, or `undefined` when unset or invalid.
+ */
+function parseStageFromRawEnv(
+  rawStage: string | undefined,
+): MigrationStage | undefined {
+  const normalized = rawStage?.trim().toLowerCase();
+
+  if (normalized && normalized in ENV_TO_STAGE) {
+    return ENV_TO_STAGE[normalized];
+  }
+
+  return undefined;
+}
 const SNAP_OWNED_ASSET_IDS = new Set<string>(SNAP_OWNED_ASSETS);
 
 /**
@@ -75,7 +118,11 @@ export class AssetsService {
 
   readonly #snapClient: SnapClient;
 
-  readonly #resolveStage: StageResolver;
+  readonly #coreMessenger: CoreMessengerCaller;
+
+  readonly #isDev: boolean;
+
+  readonly #envMigrationStage: MigrationStage | undefined;
 
   readonly cacheTtlsMilliseconds: {
     fiatExchangeRates: number;
@@ -89,24 +136,95 @@ export class AssetsService {
     coreAssetsAdapter,
     priceApiClient,
     snapClient,
-    resolveStage,
+    coreMessenger,
   }: {
     logger: ILogger;
     snapAssetsAdapter: SnapAssetsAdapter;
     coreAssetsAdapter: CoreAssetsAdapter;
     priceApiClient: PriceApiClient;
     snapClient: SnapClient;
-    resolveStage: StageResolver;
+    coreMessenger: CoreMessengerCaller;
   }) {
     this.#logger = createPrefixedLogger(logger, '[🪙 AssetsService]');
     this.#snapAssetsAdapter = snapAssetsAdapter;
     this.#coreAssetsAdapter = coreAssetsAdapter;
     this.#priceApiClient = priceApiClient;
     this.#snapClient = snapClient;
-    this.#resolveStage = resolveStage;
+    this.#coreMessenger = coreMessenger;
+    // Static env access so the Snap bundler inlines values at build time.
+    this.#isDev = process.env.ENVIRONMENT !== 'production';
+    this.#envMigrationStage = parseStageFromRawEnv(
+      process.env.TRON_ASSETS_MIGRATION_STAGE,
+    );
 
     const { cacheTtlsMilliseconds } = configProvider.get().priceApi;
     this.cacheTtlsMilliseconds = cacheTtlsMilliseconds;
+  }
+
+  /**
+   * Resolves snaps-assets migration stage for a CAIP-2 chain id.
+   *
+   * Resolution order:
+   * 1. `RemoteFeatureFlagController:getState` via Core messenger
+   * 2. `TRON_ASSETS_MIGRATION_STAGE` in non-production builds
+   * 3. {@link MigrationStage.Off}
+   *
+   * @param chainId - CAIP-2 chain id for the network.
+   * @returns The resolved migration stage.
+   */
+  async #getAssetsMigrationStage(chainId: string): Promise<MigrationStage> {
+    try {
+      const state = await this.#coreMessenger.call(
+        'RemoteFeatureFlagController:getState',
+      );
+      const flagStage = this.#parseStageFromRemoteFlags(
+        state.remoteFeatureFlags,
+        chainId,
+      );
+
+      if (flagStage !== undefined) {
+        return flagStage;
+      }
+    } catch {
+      // Fall through to env/default handling.
+    }
+
+    if (this.#isDev && this.#envMigrationStage !== undefined) {
+      return this.#envMigrationStage;
+    }
+
+    return MigrationStage.Off;
+  }
+
+  /**
+   * Extracts the migration stage for a chain from remote feature flags using
+   * Core's per-namespace flag keys and parsers.
+   *
+   * @param remoteFeatureFlags - Remote feature flag payload from the wallet.
+   * @param chainId - CAIP-2 chain id for the network.
+   * @returns The configured stage, or `undefined` when the flag key is absent.
+   */
+  #parseStageFromRemoteFlags(
+    remoteFeatureFlags: Record<string, unknown> | undefined,
+    chainId: string,
+  ): MigrationStage | undefined {
+    if (!remoteFeatureFlags) {
+      return undefined;
+    }
+
+    const namespace = getSnapsAssetsMigrationNamespace(chainId as ChainId);
+    if (!namespace) {
+      return undefined;
+    }
+
+    const flagKey = SNAPS_ASSETS_MIGRATION_FLAG_KEYS[namespace];
+    if (!(flagKey in remoteFeatureFlags)) {
+      return undefined;
+    }
+
+    return parseSnapsAssetsMigrationStage(
+      remoteFeatureFlags[flagKey] as Json | undefined,
+    );
   }
 
   static isFiat(caipAssetId: CaipAssetType): boolean {
@@ -122,7 +240,7 @@ export class AssetsService {
     }
 
     const { chainId } = parseCaipAssetType(assetId as CaipAssetType);
-    const stage = await this.#resolveStage(chainId);
+    const stage = await this.#getAssetsMigrationStage(chainId);
     const [asset] = await this.#getAccountAssetsForStage(stage, accountId, [
       assetId,
     ]);
@@ -242,7 +360,7 @@ export class AssetsService {
 
     await Promise.all(
       chainIds.map(async (chainId) => {
-        stages.set(chainId, await this.#resolveStage(chainId));
+        stages.set(chainId, await this.#getAssetsMigrationStage(chainId));
       }),
     );
 
@@ -283,6 +401,20 @@ export class AssetsService {
   }
 
   /**
+   * Compatibility alias for callers that still use the pre-migration method name.
+   *
+   * @param accountId - The keyring account ID.
+   * @param assetIds - Asset IDs to fetch for the account.
+   * @returns Assets matching the requested IDs, preserving request order.
+   */
+  async getAssetsByAccountId(
+    accountId: string,
+    assetIds: string[],
+  ): Promise<(AssetEntity | null)[]> {
+    return this.getAccountAssetsByIDs(accountId, assetIds);
+  }
+
+  /**
    * Lists the assets this Snap should expose through the Keyring API.
    *
    * Once the AssetsController migration is active, controller-owned assets are
@@ -300,7 +432,7 @@ export class AssetsService {
     await Promise.all(
       [...new Set(assets.map((asset) => asset.network))].map(
         async (network) => {
-          stages.set(network, await this.#resolveStage(network));
+          stages.set(network, await this.#getAssetsMigrationStage(network));
         },
       ),
     );
@@ -333,7 +465,7 @@ export class AssetsService {
       [...new Set(activeNetworks)].map(async (network) => {
         return {
           network,
-          stage: await this.#resolveStage(network),
+          stage: await this.#getAssetsMigrationStage(network),
         };
       }),
     );

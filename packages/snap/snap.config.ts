@@ -9,6 +9,7 @@ const config: SnapConfig = {
   server: {
     port: 8080,
   },
+  polyfills: true,
   environment: {
     ENVIRONMENT: process.env.ENVIRONMENT ?? '',
     // RPC
@@ -35,8 +36,9 @@ const config: SnapConfig = {
     TRON_HTTP_BASE_URL_MAINNET: process.env.TRON_HTTP_BASE_URL_MAINNET ?? '',
     TRON_HTTP_BASE_URL_NILE: process.env.TRON_HTTP_BASE_URL_NILE ?? '',
     TRON_HTTP_BASE_URL_SHASTA: process.env.TRON_HTTP_BASE_URL_SHASTA ?? '',
+    // Migration feature flag
+    TRON_ASSETS_MIGRATION_STAGE: process.env.TRON_ASSETS_MIGRATION_STAGE ?? '',
   },
-  polyfills: true,
 };
 
 export default config;

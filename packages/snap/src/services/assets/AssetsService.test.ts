@@ -1,4 +1,5 @@
 import type { Asset } from '@metamask/assets-controller';
+import { SNAPS_ASSETS_MIGRATION_FLAG_KEYS } from '@metamask/assets-controller';
 import type { KeyringAccount } from '@metamask/keyring-api';
 import { KeyringEvent } from '@metamask/keyring-api';
 import { emitSnapKeyringEvent } from '@metamask/keyring-snap-sdk';
@@ -19,7 +20,54 @@ import {
 import type { AssetEntity } from '../../entities/assets';
 import type { CoreMessengerCaller } from '../../types/core-messenger';
 import { mockLogger } from '../../utils/mockLogger';
-import { MigrationStage } from '../migration/stage';
+
+const TRON_FLAG_KEY = SNAPS_ASSETS_MIGRATION_FLAG_KEYS.tron;
+
+/**
+ * Builds a Core messenger `call` mock that routes feature-flag and asset reads.
+ *
+ * @param getState - Resolver for `RemoteFeatureFlagController:getState`.
+ * @param getAsset - Mock for `AssetsController:getAsset`.
+ * @returns Messenger call implementation.
+ */
+function createMessengerCallMock(
+  getState: () => unknown,
+  getAsset: jest.Mock,
+): (method: string, ...args: unknown[]) => Promise<unknown> {
+  return async (method: string, ...args: unknown[]) => {
+    switch (method) {
+      case 'RemoteFeatureFlagController:getState':
+        return getState();
+      case 'AssetsController:getAsset':
+        return getAsset(...args);
+      default:
+        return undefined;
+    }
+  };
+}
+
+/**
+ * Restores migration-stage env vars after a test mutates them.
+ *
+ * @param originalEnvironment - Previous `ENVIRONMENT` value.
+ * @param originalStage - Previous `TRON_ASSETS_MIGRATION_STAGE` value.
+ */
+function restoreMigrationStageEnv(
+  originalEnvironment: string | undefined,
+  originalStage: string | undefined,
+): void {
+  /* eslint-disable no-restricted-globals */
+  if (originalEnvironment === undefined) {
+    delete process.env.ENVIRONMENT;
+  } else {
+    process.env.ENVIRONMENT = originalEnvironment;
+  }
+  delete process.env.TRON_ASSETS_MIGRATION_STAGE;
+  if (originalStage !== undefined) {
+    process.env.TRON_ASSETS_MIGRATION_STAGE = originalStage;
+  }
+  /* eslint-enable no-restricted-globals */
+}
 
 /**
  * Builds a minimal Core `Asset` for AssetsController:getAsset mocks.
@@ -93,7 +141,7 @@ jest.mock('@metamask/keyring-snap-sdk', () => ({
 (global as any).snap = {};
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports, no-restricted-globals
-const { AssetsService } = require('./AssetsService');
+const { AssetsService, MigrationStage } = require('./AssetsService');
 
 const mockAccount: KeyringAccount = {
   id: 'test-account-id',
@@ -146,9 +194,10 @@ type WithAssetsServiceCallback<ReturnValue> = (payload: {
   mockGetAssetsMetadata: jest.Mock;
   mockSnapClient: jest.Mocked<Pick<SnapClient, 'trackError'>>;
   mockCoreMessenger: { call: jest.Mock };
-  mockResolveStage: jest.MockedFunction<
-    (chainId: string) => Promise<MigrationStage>
-  >;
+  mockGetAsset: jest.Mock;
+  setMigrationStage: (
+    stage: (typeof MigrationStage)[keyof typeof MigrationStage],
+  ) => void;
 }) => Promise<ReturnValue> | ReturnValue;
 
 /**
@@ -198,13 +247,31 @@ async function withAssetsService<ReturnValue>(
     trackError: jest.fn().mockResolvedValue(undefined),
   };
 
-  const mockMessengerCall = jest.fn().mockResolvedValue(undefined);
+  let migrationStage = MigrationStage.Off;
+  const mockGetAsset = jest.fn().mockResolvedValue(undefined);
+  const mockMessengerCall = jest.fn(
+    async (method: string, ...args: unknown[]) => {
+      if (method === 'RemoteFeatureFlagController:getState') {
+        return {
+          remoteFeatureFlags: {
+            [TRON_FLAG_KEY]: { stage: migrationStage },
+          },
+        };
+      }
+      if (method === 'AssetsController:getAsset') {
+        return mockGetAsset(...args);
+      }
+      return undefined;
+    },
+  );
   const mockCoreMessenger = {
     call: mockMessengerCall,
   };
-  const mockResolveStage = jest
-    .fn<Promise<MigrationStage>, [string]>()
-    .mockResolvedValue(MigrationStage.Off);
+  const setMigrationStage = (
+    stage: (typeof MigrationStage)[keyof typeof MigrationStage],
+  ) => {
+    migrationStage = stage;
+  };
   const mockFetchAccountAssets = jest.fn().mockResolvedValue([]);
   const mockGetAssetsMetadata = jest.fn().mockResolvedValue({});
 
@@ -239,7 +306,7 @@ async function withAssetsService<ReturnValue>(
     coreAssetsAdapter: new CoreAssetsAdapter(
       mockCoreMessenger as CoreMessengerCaller,
     ),
-    resolveStage: mockResolveStage,
+    coreMessenger: mockCoreMessenger as CoreMessengerCaller,
   });
   fetchAccountAssetsByService.set(assetsService, mockFetchAccountAssets);
 
@@ -252,7 +319,8 @@ async function withAssetsService<ReturnValue>(
     mockGetAssetsMetadata,
     mockSnapClient,
     mockCoreMessenger,
-    mockResolveStage,
+    mockGetAsset,
+    setMigrationStage,
   });
 }
 
@@ -332,10 +400,10 @@ describe('AssetsService', () => {
         async ({
           assetsService,
           mockAssetsRepository,
-          mockCoreMessenger,
-          mockResolveStage,
+          mockGetAsset,
+          setMigrationStage,
         }) => {
-          mockResolveStage.mockResolvedValue(MigrationStage.Off);
+          setMigrationStage(MigrationStage.Off);
           mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
             snapAsset,
           );
@@ -346,7 +414,7 @@ describe('AssetsService', () => {
           );
 
           expect(asset).toStrictEqual(snapAsset);
-          expect(mockCoreMessenger.call).not.toHaveBeenCalled();
+          expect(mockGetAsset).not.toHaveBeenCalled();
         },
       );
     });
@@ -357,12 +425,11 @@ describe('AssetsService', () => {
           assetsService,
           mockAssetsRepository,
           mockCoreMessenger,
-          mockResolveStage,
+          mockGetAsset,
+          setMigrationStage,
         }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerWithFallback,
-          );
-          mockCoreMessenger.call.mockResolvedValue(undefined);
+          setMigrationStage(MigrationStage.ReadAssetsControllerWithFallback);
+          mockGetAsset.mockResolvedValue(undefined);
           mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
             snapAsset,
           );
@@ -392,13 +459,11 @@ describe('AssetsService', () => {
         async ({
           assetsService,
           mockAssetsRepository,
-          mockCoreMessenger,
-          mockResolveStage,
+          mockGetAsset,
+          setMigrationStage,
         }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerWithFallback,
-          );
-          mockCoreMessenger.call.mockResolvedValue(
+          setMigrationStage(MigrationStage.ReadAssetsControllerWithFallback);
+          mockGetAsset.mockResolvedValue(
             buildControllerAsset(assetId, controllerAsset.rawAmount, {
               symbol: controllerAsset.symbol,
               name: 'Tron',
@@ -424,11 +489,9 @@ describe('AssetsService', () => {
 
     it('throws when controller asset is missing at stage ReadAssetsControllerWithoutFallback', async () => {
       await withAssetsService(
-        async ({ assetsService, mockCoreMessenger, mockResolveStage }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerWithoutFallback,
-          );
-          mockCoreMessenger.call.mockResolvedValue(undefined);
+        async ({ assetsService, mockGetAsset, setMigrationStage }) => {
+          setMigrationStage(MigrationStage.ReadAssetsControllerWithoutFallback);
+          mockGetAsset.mockResolvedValue(undefined);
 
           await expect(
             assetsService.getAccountAssetByID(accountId, assetId),
@@ -444,11 +507,9 @@ describe('AssetsService', () => {
 
     it('reads controller data at stage ReadAssetsControllerWithoutFallback', async () => {
       await withAssetsService(
-        async ({ assetsService, mockCoreMessenger, mockResolveStage }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerWithoutFallback,
-          );
-          mockCoreMessenger.call.mockResolvedValue(
+        async ({ assetsService, mockGetAsset, setMigrationStage }) => {
+          setMigrationStage(MigrationStage.ReadAssetsControllerWithoutFallback);
+          mockGetAsset.mockResolvedValue(
             buildControllerAsset(assetId, controllerAsset.rawAmount, {
               symbol: controllerAsset.symbol,
               name: 'Tron',
@@ -468,13 +529,11 @@ describe('AssetsService', () => {
         async ({
           assetsService,
           mockAssetsRepository,
-          mockCoreMessenger,
-          mockResolveStage,
+          mockGetAsset,
+          setMigrationStage,
         }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerOnly,
-          );
-          mockCoreMessenger.call.mockResolvedValue(
+          setMigrationStage(MigrationStage.ReadAssetsControllerOnly);
+          mockGetAsset.mockResolvedValue(
             buildControllerAsset(assetId, controllerAsset.rawAmount, {
               symbol: controllerAsset.symbol,
               name: 'Tron',
@@ -501,16 +560,14 @@ describe('AssetsService', () => {
           assetsService,
           mockAssetsRepository,
           mockCoreMessenger,
-          mockResolveStage,
+          setMigrationStage,
         }) => {
           const specialAsset: AssetEntity = {
             ...snapAsset,
             assetType: KnownCaip19Id.EnergyMainnet,
             symbol: 'ENERGY',
           } as AssetEntity;
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerOnly,
-          );
+          setMigrationStage(MigrationStage.ReadAssetsControllerOnly);
           mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
             specialAsset,
           );
@@ -521,10 +578,165 @@ describe('AssetsService', () => {
               KnownCaip19Id.EnergyMainnet,
             ),
           ).toStrictEqual(specialAsset);
-          expect(mockResolveStage).not.toHaveBeenCalled();
+          expect(mockCoreMessenger.call).not.toHaveBeenCalledWith(
+            'RemoteFeatureFlagController:getState',
+          );
           expect(mockCoreMessenger.call).not.toHaveBeenCalled();
         },
       );
+    });
+
+    it('falls back to TRON_ASSETS_MIGRATION_STAGE when messenger fails', async () => {
+      /* eslint-disable no-restricted-globals */
+      const originalEnvironment = process.env.ENVIRONMENT;
+      const originalStage = process.env.TRON_ASSETS_MIGRATION_STAGE;
+      process.env.ENVIRONMENT = 'local';
+      process.env.TRON_ASSETS_MIGRATION_STAGE = '1';
+      /* eslint-enable no-restricted-globals */
+
+      await withAssetsService(
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockCoreMessenger,
+          mockGetAsset,
+        }) => {
+          mockCoreMessenger.call.mockImplementation(
+            createMessengerCallMock(() => {
+              throw new Error('messenger unavailable');
+            }, mockGetAsset),
+          );
+          mockGetAsset.mockResolvedValue(undefined);
+          mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
+            snapAsset,
+          );
+
+          const asset = await assetsService.getAccountAssetByID(
+            accountId,
+            assetId,
+          );
+
+          expect(asset).toStrictEqual(snapAsset);
+          expect(mockGetAsset).toHaveBeenCalled();
+        },
+      );
+
+      restoreMigrationStageEnv(originalEnvironment, originalStage);
+    });
+
+    it('ignores TRON_ASSETS_MIGRATION_STAGE in production', async () => {
+      /* eslint-disable no-restricted-globals */
+      const originalEnvironment = process.env.ENVIRONMENT;
+      const originalStage = process.env.TRON_ASSETS_MIGRATION_STAGE;
+      process.env.ENVIRONMENT = 'production';
+      process.env.TRON_ASSETS_MIGRATION_STAGE = '3';
+      /* eslint-enable no-restricted-globals */
+
+      await withAssetsService(
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockCoreMessenger,
+          mockGetAsset,
+        }) => {
+          mockCoreMessenger.call.mockImplementation(
+            createMessengerCallMock(() => {
+              throw new Error('messenger unavailable');
+            }, mockGetAsset),
+          );
+          mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
+            snapAsset,
+          );
+
+          const asset = await assetsService.getAccountAssetByID(
+            accountId,
+            assetId,
+          );
+
+          expect(asset).toStrictEqual(snapAsset);
+          expect(mockGetAsset).not.toHaveBeenCalled();
+        },
+      );
+
+      restoreMigrationStageEnv(originalEnvironment, originalStage);
+    });
+
+    it('returns Off when remote migration flag is missing', async () => {
+      /* eslint-disable no-restricted-globals */
+      const originalEnvironment = process.env.ENVIRONMENT;
+      const originalStage = process.env.TRON_ASSETS_MIGRATION_STAGE;
+      delete process.env.TRON_ASSETS_MIGRATION_STAGE;
+      /* eslint-enable no-restricted-globals */
+
+      await withAssetsService(
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockCoreMessenger,
+          mockGetAsset,
+        }) => {
+          mockCoreMessenger.call.mockImplementation(
+            createMessengerCallMock(
+              () => ({ remoteFeatureFlags: {} }),
+              mockGetAsset,
+            ),
+          );
+          mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
+            snapAsset,
+          );
+
+          const asset = await assetsService.getAccountAssetByID(
+            accountId,
+            assetId,
+          );
+
+          expect(asset).toStrictEqual(snapAsset);
+          expect(mockGetAsset).not.toHaveBeenCalled();
+        },
+      );
+
+      restoreMigrationStageEnv(originalEnvironment, originalStage);
+    });
+
+    it('returns Off for malformed remote migration flag values', async () => {
+      /* eslint-disable no-restricted-globals */
+      const originalEnvironment = process.env.ENVIRONMENT;
+      const originalStage = process.env.TRON_ASSETS_MIGRATION_STAGE;
+      delete process.env.TRON_ASSETS_MIGRATION_STAGE;
+      /* eslint-enable no-restricted-globals */
+
+      await withAssetsService(
+        async ({
+          assetsService,
+          mockAssetsRepository,
+          mockCoreMessenger,
+          mockGetAsset,
+        }) => {
+          mockCoreMessenger.call.mockImplementation(
+            createMessengerCallMock(
+              () => ({
+                remoteFeatureFlags: {
+                  [TRON_FLAG_KEY]: { stage: 99 },
+                },
+              }),
+              mockGetAsset,
+            ),
+          );
+          mockAssetsRepository.getByAccountIdAndAssetType.mockResolvedValue(
+            snapAsset,
+          );
+
+          const asset = await assetsService.getAccountAssetByID(
+            accountId,
+            assetId,
+          );
+
+          expect(asset).toStrictEqual(snapAsset);
+          expect(mockGetAsset).not.toHaveBeenCalled();
+        },
+      );
+
+      restoreMigrationStageEnv(originalEnvironment, originalStage);
     });
 
     it('returns assets in order from getAccountAssetsByIDs', async () => {
@@ -566,7 +778,7 @@ describe('AssetsService', () => {
   describe('getAccountAssets', () => {
     it('returns only Snap-owned assets after migration starts', async () => {
       await withAssetsService(
-        async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
+        async ({ assetsService, mockAssetsRepository, setMigrationStage }) => {
           const regularAsset: AssetEntity = {
             assetType: KnownCaip19Id.TrxMainnet,
             keyringAccountId: mockAccount.id,
@@ -582,9 +794,7 @@ describe('AssetsService', () => {
             assetType: KnownCaip19Id.EnergyMainnet,
             symbol: 'ENERGY',
           };
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerWithFallback,
-          );
+          setMigrationStage(MigrationStage.ReadAssetsControllerWithFallback);
           mockAssetsRepository.getByAccountId.mockResolvedValue([
             regularAsset,
             specialAsset,
@@ -606,7 +816,7 @@ describe('AssetsService', () => {
 
     it('returns all assets while migration is off', async () => {
       await withAssetsService(
-        async ({ assetsService, mockAssetsRepository, mockResolveStage }) => {
+        async ({ assetsService, mockAssetsRepository, setMigrationStage }) => {
           const assets: AssetEntity[] = [
             {
               assetType: KnownCaip19Id.TrxMainnet,
@@ -619,7 +829,7 @@ describe('AssetsService', () => {
               iconUrl: '',
             },
           ];
-          mockResolveStage.mockResolvedValue(MigrationStage.Off);
+          setMigrationStage(MigrationStage.Off);
           mockAssetsRepository.getByAccountId.mockResolvedValue(assets);
 
           const result = await assetsService.getAccountAssets(mockAccount.id);
@@ -640,11 +850,9 @@ describe('AssetsService', () => {
           assetsService,
           mockAssetsRepository,
           mockFetchAccountAssets,
-          mockResolveStage,
+          setMigrationStage,
         }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerOnly,
-          );
+          setMigrationStage(MigrationStage.ReadAssetsControllerOnly);
           const assets: AssetEntity[] = [
             {
               assetType: KnownCaip19Id.TrxMainnet,
@@ -677,11 +885,9 @@ describe('AssetsService', () => {
           assetsService,
           mockAssetsRepository,
           mockFetchAccountAssets,
-          mockResolveStage,
+          setMigrationStage,
         }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerWithFallback,
-          );
+          setMigrationStage(MigrationStage.ReadAssetsControllerWithFallback);
           const regularAsset: AssetEntity = {
             assetType: KnownCaip19Id.TrxMainnet,
             keyringAccountId: mockAccount.id,
@@ -799,12 +1005,10 @@ describe('AssetsService', () => {
         async ({
           assetsService,
           mockAssetsRepository,
-          mockResolveStage,
+          setMigrationStage,
           mockState,
         }) => {
-          mockResolveStage.mockResolvedValue(
-            MigrationStage.ReadAssetsControllerOnly,
-          );
+          setMigrationStage(MigrationStage.ReadAssetsControllerOnly);
           const regularAsset: AssetEntity = {
             assetType: `${Network.Mainnet}/trc20:TToken`,
             keyringAccountId: mockAccount.id,

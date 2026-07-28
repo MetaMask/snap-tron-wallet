@@ -15,22 +15,9 @@ import type { AssetEntity } from '../../entities/assets';
 import { SendErrorCodes } from '../../handlers/clientRequest/types';
 import { BackgroundEventMethod } from '../../handlers/cronjob';
 import { mockLogger } from '../../utils/mockLogger';
-import { MigrationStage } from '../migration/stage';
 import { TransactionExpirationRefresherService } from '../transaction-expiration-refresher/TransactionExpirationRefresherService';
 
 describe('SendService', () => {
-  const mockResolveStage = jest.fn<Promise<MigrationStage>, [string]>();
-
-  const restoreMigrationStageMock = () => {
-    mockResolveStage.mockResolvedValue(
-      MigrationStage.ReadAssetsControllerWithFallback,
-    );
-  };
-
-  beforeEach(() => {
-    restoreMigrationStageMock();
-  });
-
   type MockTransferContract =
     Transaction<TransferContract>['raw_data']['contract'][number];
 
@@ -79,7 +66,6 @@ describe('SendService', () => {
 
     beforeEach(() => {
       jest.clearAllMocks();
-      restoreMigrationStageMock();
 
       mockAccountsService = {
         findByIdOrThrow: jest.fn().mockResolvedValue({
@@ -299,7 +285,6 @@ describe('SendService', () => {
 
     beforeEach(() => {
       jest.clearAllMocks();
-      restoreMigrationStageMock();
 
       mockAccountsService = {
         deriveTronKeypair: jest.fn(),

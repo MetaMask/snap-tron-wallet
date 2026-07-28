@@ -16,7 +16,6 @@ import type { TronKeyringAccount } from '../../entities/keyring-account';
 import type { AccountsService } from '../../services/accounts/AccountsService';
 import type { AssetsService } from '../../services/assets/AssetsService';
 import type { ConfirmationHandler } from '../../services/confirmation/ConfirmationHandler';
-import { MigrationStage } from '../../services/migration/stage';
 import type { FeeCalculatorService } from '../../services/send/FeeCalculatorService';
 import type { SendService } from '../../services/send/SendService';
 import type { ComputeFeeResult } from '../../services/send/types';
@@ -37,16 +36,6 @@ const createPassThroughTransactionExpirationRefresherService = () =>
     ),
     ensureFreshRawData: jest.fn(async ({ rawData }) => rawData),
   }) as unknown as TransactionExpirationRefresherService;
-
-const mockResolveStage = jest
-  .fn<Promise<MigrationStage>, [string]>()
-  .mockResolvedValue(MigrationStage.ReadAssetsControllerWithFallback);
-
-const restoreMigrationStageMock = () => {
-  mockResolveStage.mockResolvedValue(
-    MigrationStage.ReadAssetsControllerWithFallback,
-  );
-};
 
 type WithClientRequestHandlerCallback<ReturnValue> = (payload: {
   handler: ClientRequestHandler;
@@ -70,8 +59,6 @@ type WithClientRequestHandlerCallback<ReturnValue> = (payload: {
 async function withClientRequestHandler<ReturnValue>(
   testFunction: WithClientRequestHandlerCallback<ReturnValue>,
 ): Promise<ReturnValue> {
-  restoreMigrationStageMock();
-
   const mockAccountsService: jest.Mocked<Pick<AccountsService, 'findById'>> = {
     findById: jest.fn(),
   };
@@ -168,8 +155,6 @@ describe('ClientRequestHandler', () => {
       number.toString(16).slice(-4).padStart(4, '0');
 
     beforeEach(() => {
-      restoreMigrationStageMock();
-
       mockAccountsService = {
         findByIdOrThrow: jest.fn(),
         deriveTronKeypair: jest.fn(),
@@ -1363,8 +1348,6 @@ describe('ClientRequestHandler - signAndSendTransaction', () => {
   const transactionId = 'mock-tx-id';
 
   beforeEach(() => {
-    restoreMigrationStageMock();
-
     mockAccountsService = {
       findByIdOrThrow: jest.fn(),
       deriveTronKeypair: jest.fn(),
@@ -1947,8 +1930,6 @@ describe('ClientRequestHandler - computeStakeFee', () => {
   const TEST_ACCOUNT_ID = '550e8400-e29b-41d4-a716-446655440000';
 
   beforeEach(() => {
-    restoreMigrationStageMock();
-
     mockAccountsService = {
       findByIdOrThrow: jest.fn(),
       deriveTronKeypair: jest.fn(),
