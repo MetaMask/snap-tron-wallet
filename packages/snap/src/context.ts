@@ -17,6 +17,7 @@ import { AccountsRepository } from './services/accounts/AccountsRepository';
 import { AccountsService } from './services/accounts/AccountsService';
 import { AssetsRepository } from './services/assets/AssetsRepository';
 import { AssetsService } from './services/assets/AssetsService';
+import { SnapAssetsAdapter } from './services/assets/SnapAssetsAdapter';
 import { ConfigProvider } from './services/config';
 import { ConfirmationHandler } from './services/confirmation/ConfirmationHandler';
 import { FeeCalculatorService } from './services/send/FeeCalculatorService';
@@ -88,15 +89,21 @@ const securityAlertsApiClient = new SecurityAlertsApiClient(
   logger,
 );
 
-// Business Services - depend on Repositories, State and other Services
-const assetsService = new AssetsService({
-  logger,
-  state,
+const snapAssetsAdapter = new SnapAssetsAdapter({
   assetsRepository,
+  logger,
   trongridApiClient,
   tronHttpClient,
   priceApiClient,
   tokenApiClient,
+  snapClient,
+});
+
+// Business Services - depend on Repositories, State and other Services
+const assetsService = new AssetsService({
+  logger,
+  snapAssetsAdapter,
+  priceApiClient,
   snapClient,
 });
 

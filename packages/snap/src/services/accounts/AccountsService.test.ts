@@ -23,7 +23,6 @@ import type { AccountsRepository } from './AccountsRepository';
 import { AccountsService } from './AccountsService';
 import type { SnapClient } from '../../clients/snap/SnapClient';
 import { Network } from '../../constants';
-import type { NativeAsset } from '../../entities/assets';
 import type { TronKeyringAccount } from '../../entities/keyring-account';
 import type { ILogger } from '../../utils/logger';
 import { mockLogger } from '../../utils/mockLogger';
@@ -119,9 +118,7 @@ type WithAccountsServiceCallback = (payload: {
   >;
   mockConfigProvider: jest.Mocked<Pick<ConfigProvider, 'get'>>;
   mockLogger: ILogger;
-  mockAssetsService: jest.Mocked<
-    Pick<AssetsService, 'fetchAssetsAndBalancesForAccount' | 'saveMany'>
-  >;
+  mockAssetsService: jest.Mocked<Pick<AssetsService, 'synchronizeAccounts'>>;
   mockSnapClient: jest.Mocked<
     Pick<SnapClient, 'getBip32Entropy' | 'listEntropySources'>
   >;
@@ -265,10 +262,9 @@ async function withAccountsService(
   };
 
   const mockAssetsService: jest.Mocked<
-    Pick<AssetsService, 'fetchAssetsAndBalancesForAccount' | 'saveMany'>
+    Pick<AssetsService, 'synchronizeAccounts'>
   > = {
-    fetchAssetsAndBalancesForAccount: jest.fn().mockResolvedValue([]),
-    saveMany: jest.fn().mockResolvedValue(undefined),
+    synchronizeAccounts: jest.fn().mockResolvedValue(undefined),
   };
 
   const mockTransactionsService: jest.Mocked<
@@ -1068,7 +1064,7 @@ describe('AccountsService', () => {
   });
 
   describe('synchronizeAssets', () => {
-    it('calls fetch for each account and scope, then saveMany', async () => {
+    it('delegates account synchronization to AssetsService', async () => {
       const account: TronKeyringAccount = {
         id: 'sync-asset-id',
         address: 'TSyncAsset12345678901234567',
@@ -1080,70 +1076,28 @@ describe('AccountsService', () => {
         derivationPath: "m/44'/195'/0'/0/0",
         index: 0,
       };
-      const mockAssets: NativeAsset[] = [
-        {
-          assetType: `${Network.Mainnet}/slip44:195`,
-          keyringAccountId: 'sync-asset-id',
-          network: Network.Mainnet,
-          symbol: 'TRX',
-          decimals: 6,
-          rawAmount: '1000000',
-          uiAmount: '1',
-          iconUrl: '',
-        },
-      ];
-
       await withAccountsService(
-        async ({ accountsService, mockConfigProvider, mockAssetsService }) => {
-          mockConfigProvider.get.mockReturnValue({
-            ...MOCK_CONFIG,
-            activeNetworks: [Network.Mainnet, Network.Shasta],
-          });
-          mockAssetsService.fetchAssetsAndBalancesForAccount.mockResolvedValue(
-            mockAssets,
-          );
-
+        async ({ accountsService, mockAssetsService }) => {
           await accountsService.synchronizeAssets([account]);
 
-          expect(
-            mockAssetsService.fetchAssetsAndBalancesForAccount,
-          ).toHaveBeenCalledTimes(2);
-          expect(
-            mockAssetsService.fetchAssetsAndBalancesForAccount,
-          ).toHaveBeenCalledWith(Network.Mainnet, account);
-          expect(
-            mockAssetsService.fetchAssetsAndBalancesForAccount,
-          ).toHaveBeenCalledWith(Network.Shasta, account);
-          expect(mockAssetsService.saveMany).toHaveBeenCalledWith(
-            expect.arrayContaining(mockAssets),
+          expect(mockAssetsService.synchronizeAccounts).toHaveBeenCalledWith([
+            account,
+          ]);
+          expect(mockAssetsService.synchronizeAccounts).toHaveBeenCalledTimes(
+            1,
           );
         },
       );
     });
 
-    it('handles empty activeNetworks', async () => {
+    it('delegates an empty account list', async () => {
       await withAccountsService(
-        async ({ accountsService, mockConfigProvider, mockAssetsService }) => {
-          mockConfigProvider.get.mockReturnValue(MOCK_CONFIG);
+        async ({ accountsService, mockAssetsService }) => {
+          await accountsService.synchronizeAssets([]);
 
-          const account: TronKeyringAccount = {
-            id: 'empty-id',
-            address: 'TEmpty12345678901234567890',
-            type: TrxAccountType.Eoa,
-            options: {},
-            methods: [],
-            scopes: [],
-            entropySource: 'e1',
-            derivationPath: "m/44'/195'/0'/0/0",
-            index: 0,
-          };
-
-          await accountsService.synchronizeAssets([account]);
-
-          expect(
-            mockAssetsService.fetchAssetsAndBalancesForAccount,
-          ).not.toHaveBeenCalled();
-          expect(mockAssetsService.saveMany).toHaveBeenCalledWith([]);
+          expect(mockAssetsService.synchronizeAccounts).toHaveBeenCalledWith(
+            [],
+          );
         },
       );
     });
@@ -1232,9 +1186,9 @@ describe('AccountsService', () => {
 
           await accountsService.synchronize([account]);
 
-          expect(
-            mockAssetsService.fetchAssetsAndBalancesForAccount,
-          ).toHaveBeenCalledWith(Network.Mainnet, account);
+          expect(mockAssetsService.synchronizeAccounts).toHaveBeenCalledWith([
+            account,
+          ]);
           expect(
             mockTransactionsService.fetchNewTransactionsForAccount,
           ).toHaveBeenCalledWith(Network.Mainnet, account);

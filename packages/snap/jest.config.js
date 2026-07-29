@@ -24,10 +24,10 @@ const config = {
   // An object that configures minimum threshold enforcement for coverage results
   coverageThreshold: {
     global: {
-      branches: 70,
-      functions: 75.86,
-      lines: 82.65,
-      statements: 82.62,
+      branches: 70.63,
+      functions: 76.43,
+      lines: 82.87,
+      statements: 82.82,
     },
   },
 

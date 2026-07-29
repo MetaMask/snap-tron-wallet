@@ -9,7 +9,6 @@ import type {
   AssetConversion,
   AssetMetadata,
   FungibleAssetMarketData,
-  FungibleAssetMetadata,
   HistoricalPriceIntervals,
 } from '@metamask/snaps-sdk';
 import { assert } from '@metamask/superstruct';
@@ -18,97 +17,26 @@ import { CaipAssetTypeStruct, parseCaipAssetType } from '@metamask/utils';
 import { BigNumber } from 'bignumber.js';
 import { pick } from 'lodash';
 
-import type { AssetsRepository } from './AssetsRepository';
-import type {
-  InLockPeriodCaipAssetType,
-  NativeCaipAssetType,
-  NftCaipAssetType,
-  ReadyForWithdrawalCaipAssetType,
-  ResourceCaipAssetType,
-  StakedCaipAssetType,
-  StakingRewardsCaipAssetType,
-  TokenCaipAssetType,
-} from './types';
+import type { SnapAssetsAdapter } from './SnapAssetsAdapter';
 import type { PriceApiClient } from '../../clients/price-api/PriceApiClient';
-import type {
-  FiatTicker,
-  SpotPrice,
-  SpotPrices,
-} from '../../clients/price-api/types';
+import type { FiatTicker, SpotPrice } from '../../clients/price-api/types';
 import {
   GET_HISTORICAL_PRICES_RESPONSE_NULL_OBJECT,
   VsCurrencyParamStruct,
 } from '../../clients/price-api/types';
 import type { SnapClient } from '../../clients/snap/SnapClient';
-import type { TokenApiClient } from '../../clients/token-api/TokenApiClient';
-import type { AccountResources } from '../../clients/tron-http';
-import type { TronHttpClient } from '../../clients/tron-http/TronHttpClient';
-import type { TrongridApiClient } from '../../clients/trongrid/TrongridApiClient';
-import type {
-  RawTronUnfrozenV2,
-  Trc20Balance,
-  TronAccount,
-} from '../../clients/trongrid/types';
 import type { KnownCaip19Id, Network } from '../../constants';
-import {
-  BANDWIDTH_METADATA,
-  ENERGY_METADATA,
-  ESSENTIAL_ASSETS,
-  MAX_BANDWIDTH_METADATA,
-  MAX_ENERGY_METADATA,
-  Networks,
-  TokenMetadata,
-  TRX_IN_LOCK_PERIOD_METADATA,
-  TRX_METADATA,
-  TRX_READY_FOR_WITHDRAWAL_METADATA,
-  TRX_STAKED_FOR_BANDWIDTH_METADATA,
-  TRX_STAKED_FOR_ENERGY_METADATA,
-  TRX_STAKING_REWARDS_METADATA,
-} from '../../constants';
+import { ESSENTIAL_ASSETS, TokenMetadata } from '../../constants';
 import { configProvider } from '../../context';
 import type { AssetEntity } from '../../entities/assets';
-import { toUiAmount } from '../../utils/conversion';
 import { createPrefixedLogger, type ILogger } from '../../utils/logger';
-import type { State, UnencryptedStateValue } from '../state/State';
-
-/**
- * Normalized account data structure that provides a consistent shape for both
- * active and inactive accounts. This allows extraction functions to work
- * without needing to know the account's activation state.
- */
-type NormalizedAccountData = {
-  /** Native TRX balance in sun (0 for inactive accounts). */
-  nativeBalance: number;
-  /** TRC10 token balances as `{ key: tokenId, value: balance }[]` (empty for inactive accounts). */
-  trc10Balances: TronAccount['assetV2'];
-  /** TRC20 token balances from either account info or fallback endpoint. */
-  trc20Balances: Trc20Balance[];
-  /** Staking data including frozen balances and delegated resources. */
-  stakedData: {
-    frozenV2: TronAccount['frozenV2'];
-    unfrozenV2: TronAccount['unfrozenV2'];
-    accountResource: TronAccount['account_resource'] | undefined;
-  };
-  /** Account resources (energy, bandwidth). Empty object for inactive accounts. */
-  resources: AccountResources | Record<string, never>;
-  /** Unclaimed staking rewards in sun (0 if no rewards). */
-  stakingRewards: number;
-};
 
 export class AssetsService {
   readonly #logger: ILogger;
 
-  readonly #assetsRepository: AssetsRepository;
-
-  readonly #state: State<UnencryptedStateValue>;
-
-  readonly #trongridApiClient: TrongridApiClient;
-
-  readonly #tronHttpClient: TronHttpClient;
+  readonly #snapAssetsAdapter: SnapAssetsAdapter;
 
   readonly #priceApiClient: PriceApiClient;
-
-  readonly #tokenApiClient: TokenApiClient;
 
   readonly #snapClient: SnapClient;
 
@@ -120,30 +48,18 @@ export class AssetsService {
 
   constructor({
     logger,
-    assetsRepository,
-    state,
-    trongridApiClient,
-    tronHttpClient,
+    snapAssetsAdapter,
     priceApiClient,
-    tokenApiClient,
     snapClient,
   }: {
     logger: ILogger;
-    assetsRepository: AssetsRepository;
-    state: State<UnencryptedStateValue>;
-    trongridApiClient: TrongridApiClient;
-    tronHttpClient: TronHttpClient;
+    snapAssetsAdapter: SnapAssetsAdapter;
     priceApiClient: PriceApiClient;
-    tokenApiClient: TokenApiClient;
     snapClient: SnapClient;
   }) {
     this.#logger = createPrefixedLogger(logger, '[🪙 AssetsService]');
-    this.#assetsRepository = assetsRepository;
-    this.#state = state;
-    this.#trongridApiClient = trongridApiClient;
-    this.#tronHttpClient = tronHttpClient;
+    this.#snapAssetsAdapter = snapAssetsAdapter;
     this.#priceApiClient = priceApiClient;
-    this.#tokenApiClient = tokenApiClient;
     this.#snapClient = snapClient;
 
     const { cacheTtlsMilliseconds } = configProvider.get().priceApi;
@@ -154,1084 +70,82 @@ export class AssetsService {
     return caipAssetId.includes('swift:0/iso4217:');
   }
 
-  async getAllAssetsByAccountId(accountId: string): Promise<AssetEntity[]> {
-    return this.#assetsRepository.getByAccountId(accountId);
-  }
-
-  async getAssetsByAccountId(
+  async getAccountAssetByID(
     accountId: string,
-    assetTypes: string[],
-  ): Promise<(AssetEntity | null)[]> {
-    return this.#assetsRepository.getByAccountIdAndAssetTypes(
-      accountId,
-      assetTypes,
-    );
-  }
-
-  async getAssetByAccountId(
-    accountId: string,
-    assetType: string,
+    assetId: string,
   ): Promise<AssetEntity | null> {
-    return this.#assetsRepository.getByAccountIdAndAssetType(
-      accountId,
-      assetType,
-    );
+    return this.#snapAssetsAdapter.getAccountAsset(accountId, assetId);
+  }
+
+  async getAccountAssetsByIDs(
+    accountId: string,
+    assetIds: string[],
+  ): Promise<(AssetEntity | null)[]> {
+    return this.#snapAssetsAdapter.getAccountAssetsByIds(accountId, assetIds);
   }
 
   /**
-   * Fetches all assets and balances for an account.
+   * Compatibility alias for callers that still use the pre-rename method name.
    *
-   * Data Sources:
-   * - `getAccountInfoByAddress`: TRX balance, TRC10 tokens, TRC20 tokens (active accounts only)
-   * - `getAccountResources`: Energy and Bandwidth (returns {} for inactive accounts)
-   * - `getTrc20BalancesByAddress`: TRC20 balances fallback (works for inactive accounts)
+   * @param accountId - The keyring account ID.
+   * @param assetIds - Asset IDs to fetch for the account.
+   * @returns Assets matching the requested IDs, preserving request order.
+   */
+  async getAssetsByAccountId(
+    accountId: string,
+    assetIds: string[],
+  ): Promise<(AssetEntity | null)[]> {
+    return this.getAccountAssetsByIDs(accountId, assetIds);
+  }
+
+  /**
+   * Refreshes Snap-managed asset state for every active account/network pair.
    *
-   * Logic Flow:
-   * 1. Fetch account info, resources, and TRC20 fallback (for inactive accounts)
-   * 2. Normalize data into consistent shape via `#buildAccountData`
-   * 3. Extract all assets via `#extractAssets`
-   * 4. Fetch metadata and prices in parallel
-   * 5. Enrich assets with metadata via `#enrichAssetsWithMetadata`
-   * 6. Filter spam tokens via `#filterTokensWithoutPriceData`
+   * Each successful request is kept, including an empty one, so stale assets
+   * can be reconciled. Rejected requests are omitted so a transient upstream
+   * failure cannot clear previously persisted balances.
    *
-   * @param scope - The network to query.
-   * @param account - The keyring account.
-   * @returns Promise<AssetEntity[]> - Array of assets with balances.
+   * @param accounts - Accounts whose assets should be refreshed.
+   */
+  async synchronizeAccounts(accounts: KeyringAccount[]): Promise<void> {
+    const { activeNetworks } = configProvider.get();
+    const combinations = accounts.flatMap((account) =>
+      activeNetworks.map((network) => ({ account, network })),
+    );
+
+    const responses = await Promise.allSettled(
+      combinations.map(async ({ account, network }) => {
+        return this.#snapAssetsAdapter.fetchAccountAssets(network, account);
+      }),
+    );
+
+    const assets = responses.flatMap((response) =>
+      response.status === 'fulfilled' ? response.value : [],
+    );
+
+    await this.saveMany(assets);
+  }
+
+  /**
+   * Thin wrapper kept for tests and any direct fetch call sites.
+   *
+   * @param scope - Network to query.
+   * @param account - Account whose assets are fetched.
+   * @returns The fetched account assets.
    */
   async fetchAssetsAndBalancesForAccount(
     scope: Network,
     account: KeyringAccount,
   ): Promise<AssetEntity[]> {
-    this.#logger.info('Fetching assets and balances by account', {
-      account,
-      scope,
-    });
-
-    const [
-      tronAccountInfoRequest,
-      tronAccountResourcesRequest,
-      stakingRewardsRequest,
-    ] = await Promise.allSettled([
-      this.#trongridApiClient.getAccountInfoByAddress(scope, account.address),
-      this.#tronHttpClient.getAccountResources(scope, account.address),
-      this.#tronHttpClient.getReward(scope, account.address),
-    ]);
-
-    const isInactiveAccount = tronAccountInfoRequest.status === 'rejected';
-    if (isInactiveAccount) {
-      this.#logger.info(
-        'Account info request failed, treating as inactive account',
-        { account, scope },
-      );
-    }
-
-    const trc20BalancesFallback = isInactiveAccount
-      ? await this.#trongridApiClient
-          .getTrc20BalancesByAddress(scope, account.address)
-          .catch(async (error) => {
-            await this.#snapClient.trackError(error as Error);
-            this.#logger.warn(
-              'Failed to fetch TRC20 balances for inactive account',
-              { error, account, scope },
-            );
-            return [];
-          })
-      : [];
-
-    const accountData = this.#buildAccountData({
-      tronAccountInfoRequest,
-      tronAccountResourcesRequest,
-      trc20BalancesFallback,
-      stakingRewardsRequest,
-    });
-
-    const rawAssets = this.#extractAssets(account, scope, accountData);
-
-    const assetTypes = rawAssets.map((asset) => asset.assetType);
-    const priceableAssetTypes = this.#getPriceableAssetTypes(rawAssets);
-
-    const [assetsMetadata, spotPrices] = await Promise.all([
-      this.getAssetsMetadata(assetTypes),
-      this.#priceApiClient
-        .getMultipleSpotPrices(priceableAssetTypes, 'usd')
-        .catch(async (error) => {
-          await this.#snapClient.trackError(error as Error);
-          return {};
-        }),
-    ]);
-
-    const enrichedAssets = this.#enrichAssetsWithMetadata(
-      rawAssets,
-      assetsMetadata,
-    );
-    return this.#filterTokensWithoutPriceData(enrichedAssets, spotPrices);
-  }
-
-  /**
-   * Filters out spam tokens (those without price data).
-   * Essential assets are always kept. Tokens need price data to be included.
-   *
-   * @param assets - The assets to filter.
-   * @param spotPrices - Pre-fetched USD prices for assets.
-   * @returns The filtered assets.
-   */
-  #filterTokensWithoutPriceData(
-    assets: AssetEntity[],
-    spotPrices: SpotPrices | Record<string, never>,
-  ): AssetEntity[] {
-    const filtered = assets.filter((asset) => {
-      // Essential assets (TRX, staked, energy, bandwidth) are always kept
-      if (ESSENTIAL_ASSETS.includes(asset.assetType)) {
-        return true;
-      }
-      // Tokens: keep only if they have price data
-      const spotPrice = (spotPrices as SpotPrices)[asset.assetType];
-      return typeof spotPrice?.price === 'number';
-    });
-
-    return filtered;
-  }
-
-  /**
-   * Normalizes raw API responses into a consistent shape for both active and inactive accounts.
-   * This allows extraction functions to work without needing to know the account's activation state.
-   *
-   * @param params - The raw API responses to normalize.
-   * @param params.tronAccountInfoRequest - The settled promise result from getAccountInfoByAddress.
-   * @param params.tronAccountResourcesRequest - The settled promise result from getAccountResources.
-   * @param params.trc20BalancesFallback - TRC20 balances from fallback endpoint (empty for active accounts).
-   * @param params.stakingRewardsRequest - The settled promise result from getReward.
-   * @returns NormalizedAccountData - Consistent data shape for extraction.
-   */
-  #buildAccountData({
-    tronAccountInfoRequest,
-    tronAccountResourcesRequest,
-    trc20BalancesFallback,
-    stakingRewardsRequest,
-  }: {
-    tronAccountInfoRequest: PromiseSettledResult<TronAccount>;
-    tronAccountResourcesRequest: PromiseSettledResult<AccountResources>;
-    trc20BalancesFallback: Trc20Balance[];
-    stakingRewardsRequest: PromiseSettledResult<number>;
-  }): NormalizedAccountData {
-    const isInactiveAccount = tronAccountInfoRequest.status === 'rejected';
-    const resources =
-      tronAccountResourcesRequest.status === 'fulfilled'
-        ? tronAccountResourcesRequest.value
-        : {};
-    const stakingRewards =
-      stakingRewardsRequest.status === 'fulfilled'
-        ? Math.max(0, stakingRewardsRequest.value)
-        : 0;
-
-    if (isInactiveAccount) {
-      return {
-        nativeBalance: 0,
-        trc10Balances: [],
-        trc20Balances: trc20BalancesFallback,
-        stakedData: {
-          frozenV2: [],
-          unfrozenV2: [],
-          accountResource: undefined,
-        },
-        resources,
-        stakingRewards,
-      };
-    }
-
-    const tronAccountInfo = tronAccountInfoRequest.value;
-    return {
-      nativeBalance: tronAccountInfo.balance ?? 0,
-      trc10Balances: tronAccountInfo.assetV2 ?? [],
-      trc20Balances: tronAccountInfo.trc20 ?? [],
-      stakedData: {
-        frozenV2: tronAccountInfo.frozenV2 ?? [],
-        unfrozenV2: tronAccountInfo.unfrozenV2 ?? [],
-        accountResource: tronAccountInfo.account_resource,
-      },
-      resources,
-      stakingRewards,
-    };
-  }
-
-  /**
-   * Extracts all assets from normalized account data.
-   * Coordinates calls to individual extraction functions.
-   *
-   * @param account - The keyring account.
-   * @param scope - The network.
-   * @param data - Normalized account data.
-   * @returns AssetEntity[] - Array of all extracted assets.
-   */
-  #extractAssets(
-    account: KeyringAccount,
-    scope: Network,
-    data: NormalizedAccountData,
-  ): AssetEntity[] {
-    return [
-      this.#extractNativeAsset(account, scope, data.nativeBalance),
-      ...this.#extractStakedNativeAssets(account, scope, data.stakedData),
-      this.#extractReadyForWithdrawalAsset(account, scope, data.stakedData),
-      this.#extractInLockPeriodAsset(account, scope, data.stakedData),
-      this.#extractStakingRewardsAsset(account, scope, data.stakingRewards),
-      ...this.#extractTrc10Assets(account, scope, data.trc10Balances),
-      ...this.#extractTrc20Assets(account, scope, data.trc20Balances),
-      ...this.#extractBandwidth({
-        account,
-        scope,
-        tronAccountResources: data.resources,
-      }),
-      ...this.#extractEnergy({
-        account,
-        scope,
-        tronAccountResources: data.resources,
-      }),
-    ];
-  }
-
-  /**
-   * Returns the asset types that can be priced (native, TRC10, TRC20).
-   * Staked, energy, and bandwidth assets have non-compliant CAIP IDs that would fail the Price API.
-   *
-   * @param assets - Array of assets to filter.
-   * @returns CaipAssetType[] - Array of priceable asset types.
-   */
-  #getPriceableAssetTypes(assets: AssetEntity[]): CaipAssetType[] {
-    return assets
-      .filter(
-        (asset) =>
-          asset.assetType.includes('/slip44:') ||
-          asset.assetType.includes('/trc10:') ||
-          asset.assetType.includes('/trc20:'),
-      )
-      .map((asset) => asset.assetType);
-  }
-
-  /**
-   * Enriches assets with metadata (symbol, decimals, iconUrl) and calculates uiAmount.
-   *
-   * @param assets - Raw assets to enrich.
-   * @param assetsMetadata - Metadata lookup by asset type.
-   * @returns AssetEntity[] - Enriched assets.
-   */
-  #enrichAssetsWithMetadata(
-    assets: AssetEntity[],
-    assetsMetadata: Record<CaipAssetType, AssetMetadata | null>,
-  ): AssetEntity[] {
-    return assets.map((asset) => {
-      const metadata = assetsMetadata[
-        asset.assetType
-      ] as FungibleAssetMetadata | null;
-
-      const {
-        symbol: initialSymbol,
-        decimals: initialDecimals = 0,
-        iconUrl: initialIconUrl,
-      } = asset;
-      let symbol = initialSymbol;
-      let decimals = initialDecimals;
-      let iconUrl = initialIconUrl;
-
-      if (metadata?.fungible) {
-        const unit = metadata.units?.[0];
-        if (unit) {
-          symbol = unit.symbol ?? metadata.symbol ?? symbol;
-          decimals = unit.decimals ?? decimals;
-        } else {
-          symbol = metadata?.symbol ?? symbol;
-        }
-        iconUrl = metadata.iconUrl ?? iconUrl;
-      }
-
-      const uiAmount = toUiAmount(asset.rawAmount, decimals).toString();
-
-      return {
-        ...asset,
-        symbol,
-        decimals,
-        uiAmount,
-        iconUrl,
-      };
-    });
-  }
-
-  /**
-   * Extracts the native TRX asset from the balance.
-   *
-   * @param account - The keyring account.
-   * @param scope - The network.
-   * @param balance - The native balance in sun.
-   * @returns AssetEntity - The native TRX asset.
-   */
-  #extractNativeAsset(
-    account: KeyringAccount,
-    scope: Network,
-    balance: number,
-  ): AssetEntity {
-    return {
-      assetType: Networks[scope].nativeToken.id,
-      keyringAccountId: account.id,
-      network: scope,
-      symbol: Networks[scope].nativeToken.symbol,
-      decimals: Networks[scope].nativeToken.decimals,
-      rawAmount: balance.toString(),
-      uiAmount: toUiAmount(
-        balance,
-        Networks[scope].nativeToken.decimals,
-      ).toString(),
-      iconUrl: Networks[scope].nativeToken.iconUrl,
-    };
-  }
-
-  /**
-   * Extracts staked TRX assets (for bandwidth and energy).
-   *
-   * @param account - The keyring account.
-   * @param scope - The network.
-   * @param stakedData - Staking data including frozen balances and delegated resources.
-   * @returns AssetEntity[] - Array of staked assets (always 2: bandwidth and energy, amounts may be 0).
-   */
-  #extractStakedNativeAssets(
-    account: KeyringAccount,
-    scope: Network,
-    stakedData: NormalizedAccountData['stakedData'],
-  ): AssetEntity[] {
-    const assets: AssetEntity[] = [];
-
-    let stakedBandwidthAmount = 0;
-    let stakedEnergyAmount = 0;
-
-    stakedData.frozenV2?.forEach((frozen) => {
-      const amount = frozen.amount ?? 0;
-
-      if (frozen.type === 'ENERGY') {
-        stakedEnergyAmount += amount;
-      } else if (!frozen.type) {
-        // Item without type is for bandwidth
-        stakedBandwidthAmount += amount;
-      }
-    });
-
-    const delegatedBandwidth =
-      stakedData.accountResource?.delegated_frozenV2_balance_for_bandwidth ?? 0;
-    const delegatedEnergy =
-      stakedData.accountResource?.delegated_frozenV2_balance_for_energy ?? 0;
-
-    stakedBandwidthAmount += delegatedBandwidth;
-    stakedEnergyAmount += delegatedEnergy;
-
-    assets.push({
-      assetType: Networks[scope].stakedForBandwidth.id,
-      keyringAccountId: account.id,
-      network: scope,
-      symbol: Networks[scope].stakedForBandwidth.symbol,
-      decimals: Networks[scope].stakedForBandwidth.decimals,
-      rawAmount: stakedBandwidthAmount.toString(),
-      uiAmount: toUiAmount(
-        stakedBandwidthAmount,
-        Networks[scope].stakedForBandwidth.decimals,
-      ).toString(),
-      iconUrl: Networks[scope].stakedForBandwidth.iconUrl,
-    });
-
-    assets.push({
-      assetType: Networks[scope].stakedForEnergy.id,
-      keyringAccountId: account.id,
-      network: scope,
-      symbol: Networks[scope].stakedForEnergy.symbol,
-      decimals: Networks[scope].stakedForEnergy.decimals,
-      rawAmount: stakedEnergyAmount.toString(),
-      uiAmount: toUiAmount(
-        stakedEnergyAmount,
-        Networks[scope].stakedForEnergy.decimals,
-      ).toString(),
-      iconUrl: Networks[scope].stakedForEnergy.iconUrl,
-    });
-
-    return assets;
-  }
-
-  /**
-   * Extracts TRX ready for withdrawal (unstaked TRX that has completed the withdrawal period).
-   *
-   * @param account - The keyring account.
-   * @param scope - The network.
-   * @param stakedData - Staking data including unfrozen balances.
-   * @returns AssetEntity - The ready-for-withdrawal asset (amount may be 0).
-   */
-  #extractReadyForWithdrawalAsset(
-    account: KeyringAccount,
-    scope: Network,
-    stakedData: NormalizedAccountData['stakedData'],
-  ): AssetEntity {
-    const currentTimestamp = Date.now();
-    let readyForWithdrawalAmount = 0;
-
-    stakedData.unfrozenV2?.forEach((unfrozen: RawTronUnfrozenV2) => {
-      const expireTime = unfrozen.unfreeze_expire_time ?? 0;
-      const amount = unfrozen.unfreeze_amount ?? 0;
-
-      if (expireTime <= currentTimestamp && amount > 0) {
-        readyForWithdrawalAmount += amount;
-      }
-    });
-
-    const { id, symbol, decimals, iconUrl } =
-      Networks[scope].readyForWithdrawal;
-
-    return {
-      assetType: id,
-      keyringAccountId: account.id,
-      network: scope,
-      symbol,
-      decimals,
-      rawAmount: readyForWithdrawalAmount.toString(),
-      uiAmount: toUiAmount(readyForWithdrawalAmount, decimals).toString(),
-      iconUrl,
-    };
-  }
-
-  /**
-   * Extracts staking rewards asset (unclaimed voting rewards).
-   *
-   * @param account - The keyring account.
-   * @param scope - The network.
-   * @param stakingRewards - Unclaimed staking rewards in sun.
-   * @returns AssetEntity - The staking rewards asset.
-   */
-  #extractStakingRewardsAsset(
-    account: KeyringAccount,
-    scope: Network,
-    stakingRewards: number,
-  ): AssetEntity {
-    return {
-      assetType: Networks[scope].stakingRewards.id,
-      keyringAccountId: account.id,
-      network: scope,
-      symbol: Networks[scope].stakingRewards.symbol,
-      decimals: Networks[scope].stakingRewards.decimals,
-      rawAmount: stakingRewards.toString(),
-      uiAmount: toUiAmount(
-        stakingRewards,
-        Networks[scope].stakingRewards.decimals,
-      ).toString(),
-      iconUrl: Networks[scope].stakingRewards.iconUrl,
-    };
-  }
-
-  /**
-   * Extracts TRX that is in the lock period (unstaked but lock period not yet ended).
-   * This represents TRX that the user has initiated unstaking for but must wait
-   * the 14-day lock period before they can withdraw.
-   *
-   * @param account - The keyring account.
-   * @param scope - The network.
-   * @param stakedData - Staking data including unfrozen balances.
-   * @returns AssetEntity - The in-lock-period asset (amount may be 0).
-   */
-  #extractInLockPeriodAsset(
-    account: KeyringAccount,
-    scope: Network,
-    stakedData: NormalizedAccountData['stakedData'],
-  ): AssetEntity {
-    const currentTimestamp = Date.now();
-    let inLockPeriodAmount = 0;
-
-    stakedData.unfrozenV2?.forEach((unfrozen: RawTronUnfrozenV2) => {
-      const expireTime = unfrozen.unfreeze_expire_time ?? 0;
-      const amount = unfrozen.unfreeze_amount ?? 0;
-
-      if (expireTime > currentTimestamp && amount > 0) {
-        inLockPeriodAmount += amount;
-      }
-    });
-
-    const { id, symbol, decimals, iconUrl } = Networks[scope].inLockPeriod;
-
-    return {
-      assetType: id,
-      keyringAccountId: account.id,
-      network: scope,
-      symbol,
-      decimals,
-      rawAmount: inLockPeriodAmount.toString(),
-      uiAmount: toUiAmount(inLockPeriodAmount, decimals).toString(),
-      iconUrl,
-    };
-  }
-
-  /**
-   * Extracts current and maximum bandwidth from the account resources.
-   *
-   * @param options - Options object.
-   * @param options.account - The account to extract bandwidth for.
-   * @param options.scope - The network to extract bandwidth for.
-   * @param options.tronAccountResources - The account resources to extract bandwidth for.
-   * @returns The bandwidth assets.
-   */
-  #extractBandwidth({
-    account,
-    scope,
-    tronAccountResources,
-  }: {
-    account: KeyringAccount;
-    scope: Network;
-    tronAccountResources: AccountResources | Record<string, never>;
-  }): AssetEntity[] {
-    const freeBandwidth = tronAccountResources?.freeNetLimit ?? 0;
-    const stakingBandwidth = tronAccountResources?.NetLimit ?? 0;
-    const maximumBandwidth = freeBandwidth + stakingBandwidth;
-
-    const usedFreeBandwidth = tronAccountResources?.freeNetUsed ?? 0;
-    const usedStakingBandwidth = tronAccountResources?.NetUsed ?? 0;
-    const usedBandwidth = usedFreeBandwidth + usedStakingBandwidth;
-
-    const availableBandwidth = Math.max(0, maximumBandwidth - usedBandwidth);
-
-    return [
-      {
-        assetType: Networks[scope].bandwidth.id,
-        keyringAccountId: account.id,
-        network: scope,
-        symbol: Networks[scope].bandwidth.symbol,
-        decimals: Networks[scope].bandwidth.decimals,
-        rawAmount: availableBandwidth.toString(),
-        uiAmount: availableBandwidth.toString(),
-        iconUrl: Networks[scope].bandwidth.iconUrl,
-      },
-      {
-        assetType: Networks[scope].maximumBandwidth.id,
-        keyringAccountId: account.id,
-        network: scope,
-        symbol: Networks[scope].maximumBandwidth.symbol,
-        decimals: Networks[scope].maximumBandwidth.decimals,
-        rawAmount: maximumBandwidth.toString(),
-        uiAmount: maximumBandwidth.toString(),
-        iconUrl: Networks[scope].maximumBandwidth.iconUrl,
-      },
-    ];
-  }
-
-  /**
-   * Extracts current and maximum energy from the account resources.
-   *
-   * @param options - Options object.
-   * @param options.account - The keyring account.
-   * @param options.scope - The network.
-   * @param options.tronAccountResources - Account resources (energy, bandwidth).
-   * @returns AssetEntity[] - Array containing energy and maximum energy assets.
-   */
-  #extractEnergy({
-    account,
-    scope,
-    tronAccountResources,
-  }: {
-    account: KeyringAccount;
-    scope: Network;
-    tronAccountResources: AccountResources | Record<string, never>;
-  }): AssetEntity[] {
-    const maximumEnergy = tronAccountResources?.EnergyLimit ?? 0;
-    const usedEnergy = tronAccountResources?.EnergyUsed ?? 0;
-
-    /**
-     * We might have used more Energy than the maximum allocated
-     */
-    const availableEnergy = Math.max(0, maximumEnergy - usedEnergy);
-
-    return [
-      {
-        assetType: Networks[scope].energy.id,
-        keyringAccountId: account.id,
-        network: scope,
-        symbol: Networks[scope].energy.symbol,
-        decimals: Networks[scope].energy.decimals,
-        rawAmount: availableEnergy.toString(),
-        uiAmount: availableEnergy.toString(),
-        iconUrl: Networks[scope].energy.iconUrl,
-      },
-      {
-        assetType: Networks[scope].maximumEnergy.id,
-        keyringAccountId: account.id,
-        network: scope,
-        symbol: Networks[scope].maximumEnergy.symbol,
-        decimals: Networks[scope].maximumEnergy.decimals,
-        rawAmount: maximumEnergy.toString(),
-        uiAmount: maximumEnergy.toString(),
-        iconUrl: Networks[scope].maximumEnergy.iconUrl,
-      },
-    ];
-  }
-
-  /**
-   * Extracts TRC10 assets from the balances array.
-   *
-   * @param account - The keyring account.
-   * @param scope - The network.
-   * @param trc10Balances - TRC10 token balances as `{ key: tokenId, value: balance }[]`.
-   * @returns AssetEntity[] - Array of TRC10 asset entities.
-   */
-  #extractTrc10Assets(
-    account: KeyringAccount,
-    scope: Network,
-    trc10Balances: TronAccount['assetV2'],
-  ): AssetEntity[] {
-    return (
-      trc10Balances?.flatMap((tokenObject) => {
-        // assetV2 has structure: { "key": "token_id", "value": "balance" }
-        return {
-          assetType: `${scope}/trc10:${tokenObject.key}` as TokenCaipAssetType,
-          keyringAccountId: account.id,
-          network: scope,
-          symbol: '',
-          decimals: 0,
-          rawAmount: tokenObject.value?.toString() ?? '0',
-          uiAmount: '0',
-          iconUrl: '', // Will be enriched with metadata later
-        };
-      }) ?? []
-    );
-  }
-
-  /**
-   * Extracts TRC20 assets from a balances array.
-   * Works with both active accounts (tronAccountInfo.trc20) and inactive accounts (getTrc20BalancesByAddress).
-   *
-   * @param account - The keyring account.
-   * @param scope - The network.
-   * @param trc20Balances - Array of `Record<contractAddress, balance>` objects (e.g., `[{ "TContractAddr": "1000" }]`).
-   * @returns AssetEntity[] - Array of TRC20 asset entities.
-   */
-  #extractTrc20Assets(
-    account: KeyringAccount,
-    scope: Network,
-    trc20Balances: Trc20Balance[],
-  ): AssetEntity[] {
-    return trc20Balances.flatMap((tokenObject) => {
-      return Object.entries(tokenObject).map(([address, balance]) => {
-        return {
-          assetType: `${scope}/trc20:${address}` as TokenCaipAssetType,
-          keyringAccountId: account.id,
-          network: scope,
-          symbol: '',
-          decimals: 0,
-          rawAmount: balance,
-          uiAmount: '0',
-          iconUrl: '', // Will be enriched with metadata later
-        };
-      });
-    });
+    return this.#snapAssetsAdapter.fetchAccountAssets(scope, account);
   }
 
   async getAssetsMetadata(
     assetTypes: CaipAssetType[],
   ): Promise<Record<CaipAssetType, AssetMetadata | null>> {
-    this.#logger.info('Fetching metadata for assets', assetTypes);
-
-    const {
-      nativeAssetTypes,
-      stakedNativeAssetTypes,
-      readyForWithdrawalAssetTypes,
-      inLockPeriodAssetTypes,
-      stakingRewardsAssetTypes,
-      energyAssetTypes,
-      maximunEnergyAssetTypes,
-      bandwidthAssetTypes,
-      maximunBandwidthAssetTypes,
-      tokenTrc10AssetTypes,
-      tokenTrc20AssetTypes,
-    } = this.#splitAssetsByType(assetTypes);
-
-    const nativeTokensMetadata =
-      this.#getNativeTokensMetadata(nativeAssetTypes);
-    const stakedTokensMetadata = this.#getStakedTokensMetadata(
-      stakedNativeAssetTypes,
-    );
-    const readyForWithdrawalTokensMetadata =
-      this.#getReadyForWithdrawalTokensMetadata(readyForWithdrawalAssetTypes);
-    const inLockPeriodTokensMetadata = this.#getInLockPeriodMetadata(
-      inLockPeriodAssetTypes,
-    );
-    const stakingRewardsMetadata = this.#getStakingRewardsMetadata(
-      stakingRewardsAssetTypes,
-    );
-    const energyTokensMetadata = this.#getEnergyMetadata(energyAssetTypes);
-    const maximunEnergyTokensMetadata = this.#getMaximunEnergyMetadata(
-      maximunEnergyAssetTypes,
-    );
-    const bandwidthTokensMetadata =
-      this.#getBandwidthMetadata(bandwidthAssetTypes);
-    const maximunBandwidthTokensMetadata = this.#getMaximunBandwidthMetadata(
-      maximunBandwidthAssetTypes,
-    );
-    const tokensMetadata = await this.#getTokensMetadata([
-      ...tokenTrc10AssetTypes,
-      ...tokenTrc20AssetTypes,
-    ]);
-
-    const result = {
-      ...nativeTokensMetadata,
-      ...stakedTokensMetadata,
-      ...readyForWithdrawalTokensMetadata,
-      ...inLockPeriodTokensMetadata,
-      ...stakingRewardsMetadata,
-      ...energyTokensMetadata,
-      ...maximunEnergyTokensMetadata,
-      ...bandwidthTokensMetadata,
-      ...maximunBandwidthTokensMetadata,
-      ...tokensMetadata,
-    };
-
-    this.#logger.info('Resolved assets metadata', { assetTypes, result });
-
-    return result;
+    return this.#snapAssetsAdapter.getAssetsMetadata(assetTypes);
   }
 
-  #splitAssetsByType(assetTypes: CaipAssetType[]): {
-    nativeAssetTypes: NativeCaipAssetType[];
-    stakedNativeAssetTypes: StakedCaipAssetType[];
-    readyForWithdrawalAssetTypes: ReadyForWithdrawalCaipAssetType[];
-    inLockPeriodAssetTypes: InLockPeriodCaipAssetType[];
-    stakingRewardsAssetTypes: StakingRewardsCaipAssetType[];
-    energyAssetTypes: ResourceCaipAssetType[];
-    maximunEnergyAssetTypes: ResourceCaipAssetType[];
-    bandwidthAssetTypes: ResourceCaipAssetType[];
-    maximunBandwidthAssetTypes: ResourceCaipAssetType[];
-    tokenTrc10AssetTypes: TokenCaipAssetType[];
-    tokenTrc20AssetTypes: TokenCaipAssetType[];
-    nftAssetTypes: NftCaipAssetType[];
-  } {
-    const nativeAssetTypes = assetTypes.filter((assetType) =>
-      assetType.endsWith('/slip44:195'),
-    ) as NativeCaipAssetType[];
-    const stakedNativeAssetTypes = assetTypes.filter((assetType) =>
-      assetType.includes('/slip44:195-staked-for-'),
-    ) as StakedCaipAssetType[];
-    const readyForWithdrawalAssetTypes = assetTypes.filter((assetType) =>
-      assetType.endsWith('/slip44:195-ready-for-withdrawal'),
-    ) as ReadyForWithdrawalCaipAssetType[];
-    const inLockPeriodAssetTypes = assetTypes.filter((assetType) =>
-      assetType.endsWith('/slip44:195-in-lock-period'),
-    ) as InLockPeriodCaipAssetType[];
-    const stakingRewardsAssetTypes = assetTypes.filter((assetType) =>
-      assetType.endsWith('/slip44:195-staking-rewards'),
-    ) as StakingRewardsCaipAssetType[];
-    const energyAssetTypes = assetTypes.filter((assetType) =>
-      assetType.endsWith('/slip44:energy'),
-    ) as ResourceCaipAssetType[];
-    const maximunEnergyAssetTypes = assetTypes.filter((assetType) =>
-      assetType.endsWith('/slip44:maximum-energy'),
-    ) as ResourceCaipAssetType[];
-    const bandwidthAssetTypes = assetTypes.filter((assetType) =>
-      assetType.endsWith('/slip44:bandwidth'),
-    ) as ResourceCaipAssetType[];
-    const maximunBandwidthAssetTypes = assetTypes.filter((assetType) =>
-      assetType.endsWith('/slip44:maximum-bandwidth'),
-    ) as ResourceCaipAssetType[];
-    const tokenTrc10AssetTypes = assetTypes.filter((assetType) =>
-      assetType.includes('/trc10:'),
-    ) as TokenCaipAssetType[];
-    const tokenTrc20AssetTypes = assetTypes.filter((assetType) =>
-      assetType.includes('/trc20:'),
-    ) as TokenCaipAssetType[];
-    const nftAssetTypes = assetTypes.filter((assetType) =>
-      assetType.includes('/trc721:'),
-    ) as NftCaipAssetType[];
-
-    return {
-      nativeAssetTypes,
-      stakedNativeAssetTypes,
-      readyForWithdrawalAssetTypes,
-      inLockPeriodAssetTypes,
-      stakingRewardsAssetTypes,
-      energyAssetTypes,
-      maximunEnergyAssetTypes,
-      bandwidthAssetTypes,
-      maximunBandwidthAssetTypes,
-      tokenTrc10AssetTypes,
-      tokenTrc20AssetTypes,
-      nftAssetTypes,
-    };
-  }
-
-  #getNativeTokensMetadata(
-    assetTypes: NativeCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    const nativeTokensMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      nativeTokensMetadata[assetType] = {
-        fungible: TRX_METADATA.fungible,
-        name: TRX_METADATA.name,
-        symbol: TRX_METADATA.symbol,
-        iconUrl: TRX_METADATA.iconUrl,
-        units: [
-          {
-            decimals: TRX_METADATA.decimals,
-            symbol: TRX_METADATA.symbol,
-            name: TRX_METADATA.name,
-          },
-        ],
-      };
-    }
-
-    return nativeTokensMetadata;
-  }
-
-  #getStakedTokensMetadata(
-    assetTypes: StakedCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    // Can either be Staked for Bandwidth or Staked for Energy
-    const stakedTokensMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      const isForBandwdidth = assetType.endsWith('staked-for-bandwidth');
-
-      if (isForBandwdidth) {
-        stakedTokensMetadata[assetType] = {
-          fungible: TRX_STAKED_FOR_BANDWIDTH_METADATA.fungible,
-          name: TRX_STAKED_FOR_BANDWIDTH_METADATA.name,
-          symbol: TRX_STAKED_FOR_BANDWIDTH_METADATA.symbol,
-          iconUrl: TRX_STAKED_FOR_BANDWIDTH_METADATA.iconUrl,
-          units: [
-            {
-              decimals: TRX_STAKED_FOR_BANDWIDTH_METADATA.decimals,
-              symbol: TRX_STAKED_FOR_BANDWIDTH_METADATA.symbol,
-              name: TRX_STAKED_FOR_BANDWIDTH_METADATA.name,
-            },
-          ],
-        };
-      }
-
-      const isForEnergy = assetType.endsWith('staked-for-energy');
-
-      if (isForEnergy) {
-        stakedTokensMetadata[assetType] = {
-          fungible: TRX_STAKED_FOR_ENERGY_METADATA.fungible,
-          name: TRX_STAKED_FOR_ENERGY_METADATA.name,
-          symbol: TRX_STAKED_FOR_ENERGY_METADATA.symbol,
-          iconUrl: TRX_STAKED_FOR_ENERGY_METADATA.iconUrl,
-          units: [
-            {
-              decimals: TRX_STAKED_FOR_ENERGY_METADATA.decimals,
-              symbol: TRX_STAKED_FOR_ENERGY_METADATA.symbol,
-              name: TRX_STAKED_FOR_ENERGY_METADATA.name,
-            },
-          ],
-        };
-      }
-    }
-
-    return stakedTokensMetadata;
-  }
-
-  #getReadyForWithdrawalTokensMetadata(
-    assetTypes: ReadyForWithdrawalCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    const readyForWithdrawalTokensMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      readyForWithdrawalTokensMetadata[assetType] = {
-        fungible: TRX_READY_FOR_WITHDRAWAL_METADATA.fungible,
-        name: TRX_READY_FOR_WITHDRAWAL_METADATA.name,
-        symbol: TRX_READY_FOR_WITHDRAWAL_METADATA.symbol,
-        iconUrl: TRX_READY_FOR_WITHDRAWAL_METADATA.iconUrl,
-        units: [
-          {
-            decimals: TRX_READY_FOR_WITHDRAWAL_METADATA.decimals,
-            symbol: TRX_READY_FOR_WITHDRAWAL_METADATA.symbol,
-            name: TRX_READY_FOR_WITHDRAWAL_METADATA.name,
-          },
-        ],
-      };
-    }
-
-    return readyForWithdrawalTokensMetadata;
-  }
-
-  #getStakingRewardsMetadata(
-    assetTypes: StakingRewardsCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    const stakingRewardsMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      stakingRewardsMetadata[assetType] = {
-        fungible: TRX_STAKING_REWARDS_METADATA.fungible,
-        name: TRX_STAKING_REWARDS_METADATA.name,
-        symbol: TRX_STAKING_REWARDS_METADATA.symbol,
-        iconUrl: TRX_STAKING_REWARDS_METADATA.iconUrl,
-        units: [
-          {
-            decimals: TRX_STAKING_REWARDS_METADATA.decimals,
-            symbol: TRX_STAKING_REWARDS_METADATA.symbol,
-            name: TRX_STAKING_REWARDS_METADATA.name,
-          },
-        ],
-      };
-    }
-
-    return stakingRewardsMetadata;
-  }
-
-  #getInLockPeriodMetadata(
-    assetTypes: InLockPeriodCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    const inLockPeriodTokensMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      inLockPeriodTokensMetadata[assetType] = {
-        fungible: TRX_IN_LOCK_PERIOD_METADATA.fungible,
-        name: TRX_IN_LOCK_PERIOD_METADATA.name,
-        symbol: TRX_IN_LOCK_PERIOD_METADATA.symbol,
-        iconUrl: TRX_IN_LOCK_PERIOD_METADATA.iconUrl,
-        units: [
-          {
-            decimals: TRX_IN_LOCK_PERIOD_METADATA.decimals,
-            symbol: TRX_IN_LOCK_PERIOD_METADATA.symbol,
-            name: TRX_IN_LOCK_PERIOD_METADATA.name,
-          },
-        ],
-      };
-    }
-
-    return inLockPeriodTokensMetadata;
-  }
-
-  #getBandwidthMetadata(
-    assetTypes: ResourceCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    const bandwidthTokensMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      bandwidthTokensMetadata[assetType] = {
-        fungible: BANDWIDTH_METADATA.fungible,
-        name: BANDWIDTH_METADATA.name,
-        symbol: BANDWIDTH_METADATA.symbol,
-        iconUrl: BANDWIDTH_METADATA.iconUrl,
-        units: [
-          {
-            decimals: BANDWIDTH_METADATA.decimals,
-            symbol: BANDWIDTH_METADATA.symbol,
-            name: BANDWIDTH_METADATA.name,
-          },
-        ],
-      };
-    }
-
-    return bandwidthTokensMetadata;
-  }
-
-  #getMaximunBandwidthMetadata(
-    assetTypes: ResourceCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    const maximunBandwidthTokensMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      maximunBandwidthTokensMetadata[assetType] = {
-        fungible: MAX_BANDWIDTH_METADATA.fungible,
-        name: MAX_BANDWIDTH_METADATA.name,
-        symbol: MAX_BANDWIDTH_METADATA.symbol,
-        iconUrl: MAX_BANDWIDTH_METADATA.iconUrl,
-        units: [
-          {
-            decimals: MAX_BANDWIDTH_METADATA.decimals,
-            symbol: MAX_BANDWIDTH_METADATA.symbol,
-            name: MAX_BANDWIDTH_METADATA.name,
-          },
-        ],
-      };
-    }
-
-    return maximunBandwidthTokensMetadata;
-  }
-
-  #getEnergyMetadata(
-    assetTypes: ResourceCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    const energyTokensMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      energyTokensMetadata[assetType] = {
-        fungible: ENERGY_METADATA.fungible,
-        name: ENERGY_METADATA.name,
-        symbol: ENERGY_METADATA.symbol,
-        iconUrl: ENERGY_METADATA.iconUrl,
-        units: [
-          {
-            decimals: ENERGY_METADATA.decimals,
-            symbol: ENERGY_METADATA.symbol,
-            name: ENERGY_METADATA.name,
-          },
-        ],
-      };
-    }
-
-    return energyTokensMetadata;
-  }
-
-  #getMaximunEnergyMetadata(
-    assetTypes: ResourceCaipAssetType[],
-  ): Record<CaipAssetType, FungibleAssetMetadata | null> {
-    const maximunEnergyTokensMetadata: Record<
-      CaipAssetType,
-      FungibleAssetMetadata | null
-    > = {};
-
-    for (const assetType of assetTypes) {
-      maximunEnergyTokensMetadata[assetType] = {
-        fungible: MAX_ENERGY_METADATA.fungible,
-        name: MAX_ENERGY_METADATA.name,
-        symbol: MAX_ENERGY_METADATA.symbol,
-        iconUrl: MAX_ENERGY_METADATA.iconUrl,
-        units: [
-          {
-            decimals: MAX_ENERGY_METADATA.decimals,
-            symbol: MAX_ENERGY_METADATA.symbol,
-            name: MAX_ENERGY_METADATA.name,
-          },
-        ],
-      };
-    }
-
-    return maximunEnergyTokensMetadata;
-  }
-
-  async #getTokensMetadata(
-    assetTypes: TokenCaipAssetType[],
-  ): Promise<Record<TokenCaipAssetType, FungibleAssetMetadata | null>> {
-    return this.#tokenApiClient.getTokensMetadata(assetTypes);
-  }
-
-  /**
-   * Checks if the asset has changed compared to passed assets lookup.
-   *
-   * @param asset - The asset to check.
-   * @param assetsLookup - The lookup table to check against.
-   * @returns True if the asset has changed, false otherwise.
-   */
   static hasChanged(asset: AssetEntity, assetsLookup: AssetEntity[]): boolean {
     const savedAsset = assetsLookup.find(
       (item) =>
@@ -1374,7 +288,7 @@ export class AssetsService {
 
     const assetsToSave = [...assets, ...removedAssetsWithZeroBalance];
     // Save assets using repository
-    await this.#assetsRepository.saveMany(assetsToSave);
+    await this.#snapAssetsAdapter.saveAssets(assetsToSave);
 
     // Broadcast the current snapshot plus synthetic zero-balance removals so the
     // client can reconcile both visible assets and cached balances in one pass.
@@ -1408,11 +322,7 @@ export class AssetsService {
   }
 
   async getAll(): Promise<AssetEntity[]> {
-    const assetsByAccount =
-      (await this.#state.getKey<UnencryptedStateValue['assets']>('assets')) ??
-      {};
-
-    return Object.values(assetsByAccount).flat();
+    return this.#snapAssetsAdapter.listAllAssets();
   }
 
   /**
@@ -1441,11 +351,16 @@ export class AssetsService {
     } as AssetEntity;
   }
 
-  async getByKeyringAccountId(
-    keyringAccountId: string,
-  ): Promise<AssetEntity[]> {
+  /**
+   * Lists assets for a keyring account, ensuring essential assets are present
+   * even when they have not been synced yet (zero balance).
+   *
+   * @param keyringAccountId - The keyring account ID.
+   * @returns Assets for the account including essential zero-balance assets.
+   */
+  async getAccountAssets(keyringAccountId: string): Promise<AssetEntity[]> {
     const savedAssets =
-      await this.#assetsRepository.getByAccountId(keyringAccountId);
+      await this.#snapAssetsAdapter.listAccountAssets(keyringAccountId);
 
     /**
      * Ensure the special assets are always present whether they have been synced or not.
