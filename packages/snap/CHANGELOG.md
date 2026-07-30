@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Disclose the mandatory 9,999 TRX `WitnessCreateContract` account-upgrade burn on confirmation ([#382](https://github.com/MetaMask/snap-tron-wallet/pull/382))
+  - Include `getAccountUpgradeCost` in fee calculation so Network fee and insufficient-balance checks reflect the irreversible burn
+  - Replace the generic "Unsupported contract for simulation" copy with Super Representative candidate disclosure for this contract type
+
 ## [1.33.1]
 
 ### Fixed
